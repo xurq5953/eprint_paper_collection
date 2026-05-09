@@ -1,0 +1,800 @@
+from __future__ import annotations
+
+import argparse
+import html
+import sys
+import threading
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from eprint_flow.ai_ranker import (
+    build_ai_ranking_prompt,
+    generate_prefilter_keywords,
+    level_counts as ai_level_counts,
+    load_prefilter_keywords,
+    rank_papers_with_ai,
+    save_prefilter_keywords,
+)
+from eprint_flow.config import (
+    AI_MODEL_OPTIONS,
+    AppSettings,
+    DEFAULT_AI_BATCH_SIZE,
+    DEFAULT_AI_MODEL,
+    DEFAULT_AI_TIMEOUT_SECONDS,
+    load_settings,
+    mask_secret,
+    save_settings,
+)
+from eprint_flow.fetcher import fetch_recent_papers
+from eprint_flow.jsonio import read_json, write_json
+from eprint_flow.obsidian import update_obsidian
+from eprint_flow.paths import (
+    AI_PROMPT,
+    DEFAULT_INTEREST_DIRECTION,
+    INTEREST_DIRECTION,
+    RAW_PAPERS,
+    REVIEW_CANDIDATES,
+    REVIEW_STATE,
+    SELECTED,
+)
+from eprint_flow.zotero import import_to_zotero
+
+
+TAG_TRANSLATIONS = {
+    "格密码": "Lattice",
+    "同态加密": "Homomorphic Encryption",
+    "侧信道": "Side Channel",
+    "常数时间实现": "Constant-Time",
+    "掩码实现": "Masking",
+    "多项式环": "Polynomial Ring",
+    "后量子候选": "PQC-adjacent",
+    "哈希签名/证明": "Hash-Based Signature",
+    "隐私计算": "Privacy",
+    "安全计算": "Secure Computation",
+    "密码工程": "Implementation",
+    "实现验证": "Implementation Verification",
+    "攻击分析": "Attack Analysis",
+    "证明系统": "Proof System",
+    "签名": "Signature",
+    "密码学": "Cryptography",
+    "协议": "Protocol",
+    "承诺": "Commitment",
+    "区块链": "Blockchain",
+    "随机性": "Randomness",
+    "哈希": "Hash",
+    "椭圆曲线": "Elliptic Curve",
+    "待人工判断": "Manual Review",
+}
+
+
+def _args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--candidates", default=str(REVIEW_CANDIDATES))
+    parser.add_argument("--selected", default=str(SELECTED))
+    parser.add_argument("--state", default=str(REVIEW_STATE))
+    args, _ = parser.parse_known_args()
+    return args
+
+
+def _load_candidates(path: Path) -> list[dict]:
+    payload = read_json(path)
+    papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
+    for paper in papers:
+        paper.setdefault("selected", False)
+        paper.setdefault("note", "")
+        paper["tags"] = _english_tags(paper.get("tags", []))
+        paper["paper_direction"] = _paper_direction(paper)
+        paper["chinese_summary"] = _short_summary(paper.get("chinese_summary", ""))
+        paper["tags_text"] = ", ".join(paper.get("tags", []))
+    return papers
+
+
+def _paper_count(path: Path) -> int:
+    if not path.exists():
+        return 0
+    payload = read_json(path, default={"papers": []})
+    papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
+    return len(papers)
+
+
+def _raw_paper_date_range(path: Path) -> str:
+    if not path.exists():
+        return ""
+    payload = read_json(path, default={"papers": []})
+    papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
+    dates = sorted(
+        str(paper.get("updated", "")).strip()
+        for paper in papers
+        if isinstance(paper, dict) and str(paper.get("updated", "")).strip()
+    )
+    if not dates:
+        return ""
+    if dates[0] == dates[-1]:
+        return dates[0]
+    return f"{dates[0]} - {dates[-1]}"
+
+
+def _clear_loaded_candidates() -> None:
+    prefixes = ("selected_", "level_", "score_", "tags_", "note_")
+    for key in list(st.session_state):
+        if key in {"papers", "editor"} or key.startswith(prefixes):
+            st.session_state.pop(key, None)
+
+
+def _load_interest_direction() -> str:
+    if INTEREST_DIRECTION.exists():
+        text = INTEREST_DIRECTION.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return DEFAULT_INTEREST_DIRECTION
+
+
+def _load_prompt_preview(interest_direction: str) -> str:
+    if AI_PROMPT.exists():
+        text = AI_PROMPT.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return build_ai_ranking_prompt(interest_direction=interest_direction)
+
+
+def _normalize_row(row: dict) -> dict:
+    item = dict(row)
+    tags_text = str(item.pop("tags_text", "") or "")
+    item["tags"] = _english_tags([tag.strip() for tag in tags_text.split(",") if tag.strip()])
+    item["selected"] = bool(item.get("selected", False))
+    item["note"] = "" if pd.isna(item.get("note", "")) else str(item.get("note", ""))
+    return item
+
+
+def _save_state(rows: list[dict], candidates_path: Path, selected_path: Path, state_path: Path) -> int:
+    normalized = [_normalize_row(row) for row in rows]
+    selected = [row for row in normalized if row.get("selected")]
+    write_json(candidates_path, {"count": len(normalized), "papers": normalized})
+    write_json(state_path, {"count": len(normalized), "papers": normalized})
+    write_json(selected_path, {"count": len(selected), "papers": selected})
+    return len(selected)
+
+
+def _inject_style() -> None:
+    st.markdown(
+        """
+        <style>
+        [data-testid="stMarkdownContainer"],
+        [data-testid="stText"],
+        [data-testid="stExpander"] {
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+        .paper-direction {
+            font-weight: 700;
+            color: #0f766e;
+            line-height: 1.25;
+            padding-top: 0.1rem;
+        }
+        .paper-id {
+            color: #64748b;
+            font-size: 0.78rem;
+            line-height: 1.25;
+            margin-top: 0.2rem;
+        }
+        .paper-right {
+            text-align: right;
+            font-size: 0.9rem;
+            line-height: 1.45;
+        }
+        .paper-right a {
+            white-space: nowrap;
+        }
+        div[data-testid="stCheckbox"] label {
+            min-height: 2.25rem;
+            gap: 0.45rem;
+            font-weight: 700;
+        }
+        div[data-testid="stCheckbox"] input[type="checkbox"] {
+            width: 1.45rem;
+            height: 1.45rem;
+            accent-color: #16a34a;
+        }
+        div[data-testid="stCheckbox"] p {
+            font-size: 1rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    components.html(
+        """
+        <script>
+        (function() {
+            const handler = function(e) {
+                if ((e.key || '').toLowerCase() !== 'c' || e.altKey) return;
+                const tag = (e.target && e.target.tagName || '').toLowerCase();
+                if (tag === 'input' || tag === 'textarea' || (e.target && e.target.isContentEditable)) return;
+                e.stopImmediatePropagation();
+            };
+            const suppressClearCachesDialog = function() {
+                const doc = window.parent.document;
+                doc.querySelectorAll('[role="dialog"], [data-testid="stModal"]').forEach(function(node) {
+                    if ((node.innerText || '').includes('Clear caches')) {
+                        node.remove();
+                    }
+                });
+            };
+            if (!window.parent.__eprintFlowCopyHandlerInstalled) {
+                window.parent.__eprintFlowCopyHandlerInstalled = true;
+                window.parent.addEventListener('keydown', handler, true);
+            }
+            if (!window.parent.__eprintFlowClearCachesObserverInstalled) {
+                window.parent.__eprintFlowClearCachesObserverInstalled = true;
+                new window.parent.MutationObserver(suppressClearCachesDialog).observe(
+                    window.parent.document.body,
+                    {childList: true, subtree: true}
+                );
+            }
+            suppressClearCachesDialog();
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def _widget_key(prefix: str, paper: dict) -> str:
+    safe_id = str(paper.get("eprint_id", "")).replace("/", "_").replace(" ", "_")
+    return f"{prefix}_{safe_id}"
+
+
+def _paper_text_list(value: object) -> str:
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    return str(value or "")
+
+
+def _short_summary(value: object, max_chars: int = 100) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1].rstrip() + "…"
+
+
+def _english_tags(tags: object) -> list[str]:
+    if isinstance(tags, str):
+        values = [tag.strip() for tag in tags.split(",")]
+    elif isinstance(tags, list):
+        values = [str(tag).strip() for tag in tags]
+    else:
+        values = []
+    converted = []
+    for tag in values:
+        if not tag:
+            continue
+        english = TAG_TRANSLATIONS.get(tag, tag)
+        if english not in converted:
+            converted.append(english)
+    return converted
+
+
+def _paper_direction(paper: dict) -> str:
+    direction = str(paper.get("paper_direction", "") or "").strip()
+    if direction:
+        return direction
+    for tag in _english_tags(paper.get("tags", [])):
+        if tag != "ePrint":
+            return tag
+    return "待判断"
+
+
+def _link_html(label: str, url: str) -> str:
+    if not url:
+        return ""
+    return f'<a href="{html.escape(url, quote=True)}" target="_blank">{html.escape(label)}</a>'
+
+
+def _apply_paper_widgets(paper: dict) -> dict:
+    eprint_id = paper.get("eprint_id", "")
+    title = paper.get("title", "")
+    authors = _paper_text_list(paper.get("authors", []))
+    updated = paper.get("updated", "")
+    match_level = paper.get("match_level", "Weak Match")
+    relevance_score = int(paper.get("relevance_score", 0) or 0)
+    paper_direction = _paper_direction(paper)
+
+    with st.container(border=True):
+        direction_col, main_col, meta_col, pick_col = st.columns([1.25, 6.4, 2.1, 1.0], vertical_alignment="top")
+        with direction_col:
+            st.markdown(
+                f"<div class='paper-direction'>{html.escape(paper_direction)}</div>"
+                f"<div class='paper-id'>{html.escape(str(eprint_id))}</div>",
+                unsafe_allow_html=True,
+            )
+        with main_col:
+            st.markdown(f"**{title}**")
+            if authors:
+                st.caption(authors)
+
+            summary = _short_summary(paper.get("chinese_summary", ""))
+            if summary:
+                st.markdown(f"**中文总结**  \n{summary}")
+            tags_value = paper.get("tags_text", "") or _paper_text_list(_english_tags(paper.get("tags", [])))
+            tags_text = st.text_input(
+                "Tags",
+                value=str(tags_value),
+                key=_widget_key("tags", paper),
+            )
+
+            links = " · ".join(
+                link
+                for link in [
+                    _link_html("ePrint 页面", str(paper.get("paper_url", "") or "")),
+                    _link_html("PDF", str(paper.get("pdf_url", "") or "")),
+                ]
+                if link
+            )
+        with meta_col:
+            meta_parts = [
+                f"<strong>Match</strong> {html.escape(str(match_level))}",
+                f"<strong>Score</strong> {relevance_score}",
+            ]
+            if updated:
+                meta_parts.append(html.escape(str(updated)))
+            if links:
+                meta_parts.append(links)
+            st.markdown(
+                "<div class='paper-right'>"
+                + "<br>".join(meta_parts)
+                + "</div>",
+                unsafe_allow_html=True,
+            )
+        with pick_col:
+            selected = st.checkbox(
+                "收录",
+                value=bool(paper.get("selected", False)),
+                key=_widget_key("selected", paper),
+            )
+
+    return {
+        **paper,
+        "selected": selected,
+        "paper_direction": paper_direction,
+        "chinese_summary": summary,
+        "match_level": match_level,
+        "relevance_score": relevance_score,
+        "tags_text": tags_text,
+        "note": str(paper.get("note", "") or ""),
+    }
+
+
+def _paper_from_widget_state(paper: dict) -> dict:
+    updated = dict(paper)
+    value_keys = {
+        "selected": _widget_key("selected", paper),
+        "tags_text": _widget_key("tags", paper),
+    }
+    for field, key in value_keys.items():
+        if key in st.session_state:
+            updated[field] = st.session_state[key]
+    return updated
+
+
+def _save_current_review_state(
+    papers: list[dict],
+    candidates_path: Path,
+    selected_path: Path,
+    state_path: Path,
+) -> int:
+    rows = [_paper_from_widget_state(paper) for paper in papers]
+    count = _save_state(rows, candidates_path, selected_path, state_path)
+    st.session_state.papers = rows
+    return count
+
+
+def _workflow_tab() -> None:
+    import time as _time
+
+    st.subheader("Daily Flow")
+    raw_count = _paper_count(RAW_PAPERS)
+    raw_date_range = _raw_paper_date_range(RAW_PAPERS)
+    candidate_count = _paper_count(REVIEW_CANDIDATES)
+    selected_count = _paper_count(SELECTED)
+    raw_col, candidate_col, selected_col = st.columns(3)
+    with raw_col:
+        st.metric("Raw papers", raw_count)
+        if raw_date_range:
+            st.caption(f"Paper dates: {raw_date_range}")
+    with candidate_col:
+        st.metric("Review candidates", candidate_count)
+    with selected_col:
+        st.metric("Selected", selected_count)
+
+    if st.session_state.pop("fetch_success", None):
+        st.success(st.session_state.pop("fetch_success_message", "Fetched ePrint papers."))
+
+    if st.button("Fetch ePrint", type="primary"):
+        try:
+            with st.spinner("Fetching recent ePrint papers..."):
+                papers = fetch_recent_papers()
+            _clear_loaded_candidates()
+            st.session_state.fetch_success = True
+            st.session_state.fetch_success_message = f"Fetched {len(papers)} papers into {RAW_PAPERS}"
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Fetch failed: {exc}")
+
+    if "saved_interest_direction" not in st.session_state:
+        st.session_state.saved_interest_direction = _load_interest_direction()
+    if "interest_direction" not in st.session_state:
+        st.session_state.interest_direction = st.session_state.saved_interest_direction
+    st.session_state.setdefault("ai_job", None)
+
+    if st.session_state.pop("ai_success", None):
+        st.success(st.session_state.pop("ai_success_message", "AI screening completed."))
+
+    st.divider()
+    st.subheader("感兴趣方向")
+    st.text_area(
+        "只写你关心的方向、主题、关键词或排除偏好；Prompt 会自动组装筛选规则。",
+        height=150,
+        key="interest_direction",
+    )
+    interest_direction = st.session_state.get("interest_direction", DEFAULT_INTEREST_DIRECTION)
+    saved_interest_direction = st.session_state.get("saved_interest_direction", DEFAULT_INTEREST_DIRECTION)
+    interest_changed = interest_direction.strip() != saved_interest_direction.strip()
+
+    if st.button("Save", type="primary"):
+        was_interest_changed = interest_changed
+        prompt_text = build_ai_ranking_prompt(interest_direction=interest_direction)
+        INTEREST_DIRECTION.parent.mkdir(parents=True, exist_ok=True)
+        INTEREST_DIRECTION.write_text(interest_direction.strip() + "\n", encoding="utf-8")
+        AI_PROMPT.parent.mkdir(parents=True, exist_ok=True)
+        AI_PROMPT.write_text(prompt_text + "\n", encoding="utf-8")
+        st.session_state.saved_interest_direction = interest_direction.strip()
+        saved_interest_direction = interest_direction.strip()
+        interest_changed = False
+
+        should_refresh_keywords = was_interest_changed or not load_prefilter_keywords(
+            interest_direction=saved_interest_direction
+        )
+        if should_refresh_keywords:
+            try:
+                settings = load_settings()
+                with st.spinner("Generating local prefilter keywords..."):
+                    keywords = generate_prefilter_keywords(interest_direction, settings=settings)
+                save_prefilter_keywords(keywords, interest_direction)
+                st.success(f"Saved interest, prompt, and {len(keywords)} local prefilter keywords.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Saved interest and prompt, but keyword generation failed: {exc}")
+        else:
+            st.success("Interest, prompt, and local prefilter keywords are already up to date.")
+
+    if interest_changed:
+        st.warning("感兴趣方向已修改。点击 Save 后会更新本地 Prompt 和 Local prefilter 关键词。")
+
+    keywords = load_prefilter_keywords(interest_direction=saved_interest_direction) or []
+    if keywords:
+        st.caption(f"Local prefilter keywords ({len(keywords)}): " + ", ".join(keywords))
+    else:
+        st.caption("Local prefilter keywords: 尚未生成。点击 Save 后会向 AI 请求关键词列表。")
+
+    prompt_text = _load_prompt_preview(saved_interest_direction)
+    st.session_state.ai_prompt = prompt_text
+
+    ai_job = st.session_state.get("ai_job")
+    thread = ai_job.get("thread") if isinstance(ai_job, dict) else None
+    thread_alive = thread is not None and thread.is_alive()
+
+    # Handle completion
+    if isinstance(ai_job, dict) and ai_job.get("done"):
+        if thread is not None:
+            thread.join(timeout=0)
+        st.session_state.ai_job = None
+        if ai_job.get("error"):
+            err_msg = str(ai_job["error"])
+            if "stop" in err_msg.lower() or "cancel" in err_msg.lower() or "中断" in err_msg:
+                st.warning(f"AI 筛选已终止。")
+            else:
+                st.error(f"AI screening failed: {err_msg}")
+        else:
+            papers = ai_job.get("result") or []
+            _clear_loaded_candidates()
+            st.session_state.ai_success = True
+            st.session_state.ai_success_message = f"AI ranked {len(papers)} papers. {ai_level_counts(papers)}"
+            st.rerun()
+
+    st.divider()
+    st.subheader("Prompt 预览")
+    st.text_area(
+        "AI 筛选时会把这段 Prompt 和抓取到的论文 JSON 一起发送给 API；你可以先审核规则。",
+        prompt_text,
+        height=340,
+        disabled=True,
+    )
+
+    st.divider()
+    if thread_alive:
+        progress = ai_job.get("progress") or {}
+        message = progress.get("message") or "AI 筛选中..."
+        done = float(progress.get("done") or 0)
+        total = int(progress.get("total") or 0)
+        kept = int(progress.get("kept") or 0)
+        st.info(f"{message} 已保留 {kept} 篇。点击「停止筛选」会在当前批次完成后终止。")
+        if total > 0:
+            st.progress(min(max(done / total, 0.0), 1.0), text=f"{done:g}/{total} batches")
+        if st.button("停止筛选", type="secondary"):
+            ai_job["cancel_event"].set()
+            st.rerun()
+        _time.sleep(1.5)
+        st.rerun()
+    else:
+        disabled_reason = ""
+        if not RAW_PAPERS.exists():
+            disabled_reason = "请先 Fetch ePrint。"
+        elif interest_changed:
+            disabled_reason = "感兴趣方向已修改，请先 Save。"
+        elif not keywords:
+            disabled_reason = "本地预筛关键词尚未生成，请先 Save。"
+        if disabled_reason:
+            st.caption(f"AI 筛选暂不可用：{disabled_reason}")
+        if st.button(
+            "AI 筛选",
+            type="primary",
+            disabled=bool(disabled_reason),
+        ):
+            settings = load_settings()
+            job = {
+                "cancel_event": threading.Event(),
+                "done": False,
+                "result": None,
+                "error": None,
+                "progress": None,
+                "thread": None,
+            }
+
+            def _progress(done: float, total: int, kept: int, msg: str) -> None:
+                job["progress"] = {
+                    "done": done,
+                    "total": total,
+                    "kept": kept,
+                    "message": msg,
+                }
+
+            def _run_screening() -> None:
+                try:
+                    papers = rank_papers_with_ai(
+                        input_path=RAW_PAPERS,
+                        output_path=REVIEW_CANDIDATES,
+                        interest_direction=saved_interest_direction,
+                        settings=settings,
+                        progress_callback=_progress,
+                        cancel_check=job["cancel_event"].is_set,
+                    )
+                    job["result"] = papers
+                    job["error"] = None
+                except Exception as exc:
+                    job["result"] = None
+                    job["error"] = str(exc)
+                finally:
+                    job["done"] = True
+
+            thread = threading.Thread(target=_run_screening, daemon=True)
+            job["thread"] = thread
+            st.session_state.ai_job = job
+            thread.start()
+            st.rerun()
+
+
+def _review_tab(candidates_path: Path, selected_path: Path, state_path: Path) -> None:
+    st.subheader("Review Papers")
+    if not candidates_path.exists():
+        st.info("No candidates yet. Fetch papers and run AI screening in the Flow tab first.")
+        return
+
+    if "papers" not in st.session_state:
+        st.session_state.papers = _load_candidates(candidates_path)
+
+    papers = st.session_state.papers
+    levels = ["Strong Match", "Possible Match", "Weak Match"]
+    filter_col, search_col = st.columns([1, 2])
+    with filter_col:
+        selected_levels = st.multiselect("Match level", levels, default=levels)
+    with search_col:
+        query = st.text_input("Search title / abstract / tag", "")
+
+    filtered = []
+    query_lower = query.lower().strip()
+    for paper in papers:
+        haystack = " ".join(
+            [
+                str(paper.get("title", "")),
+                str(paper.get("abstract", "")),
+                str(paper.get("paper_direction", "")),
+                str(paper.get("tags_text", "")),
+                str(paper.get("category", "")),
+                str(paper.get("reason", "")),
+            ]
+        ).lower()
+        if paper.get("match_level") in selected_levels and (not query_lower or query_lower in haystack):
+            filtered.append(paper)
+
+    st.caption(f"{len(filtered)} shown / {len(papers)} total")
+    if not filtered:
+        st.info("No papers match the current filters.")
+        return
+
+    if st.button("Save current review state", type="primary", key="save_review_top"):
+        count = _save_current_review_state(papers, candidates_path, selected_path, state_path)
+        st.success(f"Saved {count} selected papers to {selected_path}")
+
+    edited = [_apply_paper_widgets(paper) for paper in filtered]
+    edited_by_id = {row["eprint_id"]: row for row in edited}
+    merged = []
+    for paper in papers:
+        if paper["eprint_id"] in edited_by_id:
+            merged.append({**paper, **edited_by_id[paper["eprint_id"]]})
+        else:
+            merged.append(paper)
+
+    col1, col2 = st.columns([1, 5])
+    with col1:
+        if st.button("Save selections", type="primary", key="save_review_bottom"):
+            count = _save_state(merged, candidates_path, selected_path, state_path)
+            st.session_state.papers = merged
+            st.success(f"Saved {count} selected papers to {selected_path}")
+    with col2:
+        st.write("保存会同时更新 review candidates、review state 和 selected.json。")
+
+
+def _import_tab() -> None:
+    st.subheader("Import")
+    selected_count = _paper_count(SELECTED)
+    st.metric("Selected papers", selected_count)
+
+    st.info("Dry run 只预览将要导入的论文，不会写入 Zotero 或 Obsidian。建议正式导入前先运行一次。")
+    execute = st.checkbox("Enable Zotero write", help="勾选后才允许写入 Zotero；Obsidian 写入不需要勾选。")
+
+    dry_col, obsidian_col, zotero_col = st.columns(3, vertical_alignment="top")
+    with dry_col:
+        if st.button("Dry run", use_container_width=True):
+            try:
+                papers, _ = import_to_zotero(dry_run=True)
+                st.success(f"{len(papers)} selected papers would be imported.")
+                for paper in papers[:20]:
+                    st.write(f"- {paper.get('eprint_id')} {paper.get('title')} [{paper.get('match_level')}]")
+                if len(papers) > 20:
+                    st.write(f"...and {len(papers) - 20} more.")
+            except Exception as exc:
+                st.error(f"Dry run failed: {exc}")
+
+    with obsidian_col:
+        if st.button("Write Obsidian", use_container_width=True, disabled=selected_count == 0):
+            try:
+                written = update_obsidian()
+                st.success(f"Wrote {len(written)} Obsidian files.")
+            except Exception as exc:
+                st.error(f"Obsidian update failed: {exc}")
+
+    with zotero_col:
+        if st.button("Write Zotero + Obsidian", use_container_width=True, disabled=not execute or selected_count == 0):
+            try:
+                with st.spinner("Writing Zotero and Obsidian..."):
+                    papers, zotero_keys = import_to_zotero(dry_run=False)
+                    written = update_obsidian(selected_papers=papers, zotero_keys=zotero_keys)
+                st.success(f"Updated {len(zotero_keys)} Zotero items and wrote {len(written)} Obsidian files.")
+            except Exception as exc:
+                st.error(f"Import failed: {exc}")
+
+
+def _settings_tab() -> None:
+    st.subheader("Settings")
+    settings = load_settings()
+
+    with st.form("settings_form"):
+        st.markdown("#### Zotero")
+        zotero_col1, zotero_col2 = st.columns([1, 2])
+        with zotero_col1:
+            library_type = st.selectbox(
+                "Library type",
+                ["user", "group"],
+                index=0 if settings.zotero_library_type != "group" else 1,
+            )
+        with zotero_col2:
+            library_id = st.text_input("Library ID", value=settings.zotero_library_id)
+        zotero_api_key = st.text_input("Zotero API key", value=settings.zotero_api_key, type="password")
+
+        st.markdown("#### AI")
+        ai_base_url = st.text_input("AI base URL", value=settings.ai_base_url)
+        ai_api_key = st.text_input("AI API key", value=settings.ai_api_key, type="password")
+        ai_model = st.selectbox(
+            "AI model",
+            AI_MODEL_OPTIONS,
+            index=AI_MODEL_OPTIONS.index(settings.ai_model)
+            if settings.ai_model in AI_MODEL_OPTIONS
+            else AI_MODEL_OPTIONS.index(DEFAULT_AI_MODEL),
+        )
+        ai_col1, ai_col2 = st.columns(2)
+        with ai_col1:
+            ai_batch_size = st.number_input(
+                "AI batch size",
+                min_value=1,
+                max_value=50,
+                value=settings.ai_batch_size or DEFAULT_AI_BATCH_SIZE,
+                step=1,
+            )
+        with ai_col2:
+            ai_timeout_seconds = st.number_input(
+                "AI timeout seconds",
+                min_value=30,
+                max_value=900,
+                value=settings.ai_timeout_seconds or DEFAULT_AI_TIMEOUT_SECONDS,
+                step=30,
+            )
+        st.markdown("#### Obsidian")
+        obsidian_vault = st.text_input(
+            "Vault path",
+            value=settings.obsidian_vault,
+            help="Obsidian 待读清单会写入该 vault 下的 论文待阅读 目录。",
+        )
+
+        submitted = st.form_submit_button("Save settings", type="primary", use_container_width=True)
+        if submitted:
+            save_settings(
+                AppSettings(
+                    zotero_library_type=library_type,
+                    zotero_library_id=library_id,
+                    zotero_api_key=zotero_api_key,
+                    ai_base_url=ai_base_url,
+                    ai_api_key=ai_api_key,
+                    ai_model=ai_model,
+                    ai_batch_size=int(ai_batch_size),
+                    ai_timeout_seconds=int(ai_timeout_seconds),
+                    ai_prefilter_enabled=True,
+                    ai_max_papers=settings.ai_max_papers,
+                    ai_abstract_max_chars=settings.ai_abstract_max_chars,
+                    ai_full_scan=False,
+                    obsidian_vault=obsidian_vault,
+                )
+            )
+            st.success("Settings saved to local/.env")
+
+    current = load_settings()
+    st.caption(
+        "Current: "
+        f"Zotero {current.zotero_library_type}/{current.zotero_library_id or '-'} · "
+        f"AI {current.ai_base_url or '-'} · "
+        f"Key {mask_secret(current.ai_api_key) or '-'} · "
+        f"Model {current.ai_model} · "
+        f"Batch {current.ai_batch_size} · "
+        f"Timeout {current.ai_timeout_seconds}s · "
+        "Prefilter always on · "
+        f"Obsidian {current.obsidian_vault or '-'}"
+    )
+
+
+def main() -> None:
+    args = _args()
+    candidates_path = Path(args.candidates)
+    selected_path = Path(args.selected)
+    state_path = Path(args.state)
+
+    st.set_page_config(page_title="ePrint量子速读", layout="wide")
+    _inject_style()
+    st.title("ePrint量子速读")
+    flow_page, review_page, import_page, settings_page = st.tabs(["Flow", "Review", "Import", "Settings"])
+    with flow_page:
+        _workflow_tab()
+    with review_page:
+        _review_tab(candidates_path, selected_path, state_path)
+    with import_page:
+        _import_tab()
+    with settings_page:
+        _settings_tab()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,23 @@
+[project]
+name = "eprint-paper-collection"
+version = "0.1.0"
+description = "Collect, rank, review, import, and track recent IACR ePrint papers."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "beautifulsoup4>=4.12.3",
+  "pandas>=2.2.2",
+  "python-dotenv>=1.0.1",
+  "requests>=2.32.3",
+  "streamlit>=1.37.0",
+]
+
+[project.scripts]
+eprint-flow = "eprint_flow.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

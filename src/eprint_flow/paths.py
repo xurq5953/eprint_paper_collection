@@ -1,0 +1,27 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+LOCAL_DIR = PROJECT_ROOT / "local"
+DATA_DIR = LOCAL_DIR / "data"
+LOGS_DIR = LOCAL_DIR / "logs"
+RAW_PAPERS = DATA_DIR / "papers_raw.json"
+REVIEW_CANDIDATES = DATA_DIR / "review_candidates.json"
+SELECTED = DATA_DIR / "selected.json"
+REVIEW_STATE = DATA_DIR / "review_state.json"
+AI_PROMPT = DATA_DIR / "ai_rank_prompt.md"
+INTEREST_DIRECTION = DATA_DIR / "interest_direction.md"
+PREFILTER_KEYWORDS = DATA_DIR / "prefilter_keywords.json"
+DEFAULT_INTEREST_DIRECTION = "示例方向：后量子密码、全同态加密、零知识证明。"
+
+DEFAULT_VAULT = Path.home() / "Documents" / "Obsidian Vault"
+
+
+def ensure_local_state() -> None:
+    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if not INTEREST_DIRECTION.exists():
+        INTEREST_DIRECTION.write_text(DEFAULT_INTEREST_DIRECTION + "\n", encoding="utf-8")
