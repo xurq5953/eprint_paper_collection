@@ -26,7 +26,7 @@ if (-not (Test-Path $LocalEnv)) {
 }
 
 if (-not (Test-Path $InterestDirection)) {
-    "示例方向：后量子密码、全同态加密、零知识证明。" | Set-Content -Path $InterestDirection -Encoding UTF8
+    "Example interests: post-quantum cryptography, fully homomorphic encryption, zero-knowledge proofs." | Set-Content -Path $InterestDirection -Encoding UTF8
 }
 
 $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
@@ -39,6 +39,6 @@ Write-Host "Installing or refreshing project dependencies..."
 & $VenvPython -m pip install -e .
 
 Write-Host ""
-Write-Host "Starting ePrint量子速读 at http://localhost:8501"
+Write-Host "Starting ePrint Flow at http://localhost:8501"
 Write-Host "Close this window to stop the web app."
 & $VenvPython -m streamlit run "src\eprint_flow\review_app.py" --server.port 8501
