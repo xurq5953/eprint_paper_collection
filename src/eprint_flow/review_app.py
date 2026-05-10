@@ -263,19 +263,6 @@ def _inject_style() -> None:
         .paper-right a {
             white-space: nowrap;
         }
-        div[data-testid="stCheckbox"] label {
-            min-height: 2.25rem;
-            gap: 0.45rem;
-            font-weight: 700;
-        }
-        div[data-testid="stCheckbox"] input[type="checkbox"] {
-            width: 1.45rem;
-            height: 1.45rem;
-            accent-color: #16a34a;
-        }
-        div[data-testid="stCheckbox"] p {
-            font-size: 1rem;
-        }
         div[class*="st-key-review_action_bar"] {
             position: fixed;
             left: 0;
@@ -287,6 +274,12 @@ def _inject_style() -> None:
             background: rgba(255, 255, 255, 0.96);
             box-shadow: 0 -8px 24px rgba(15, 23, 42, 0.12);
             backdrop-filter: blur(8px);
+        }
+        div[class*="st-key-selected_card_"] {
+            background: #ecfdf5;
+            border-radius: 0.5rem;
+            outline: 2px solid #86efac;
+            outline-offset: 2px;
         }
         div[class*="st-key-preview_card_"] {
             background: #fff7ed;
@@ -306,6 +299,9 @@ def _inject_style() -> None:
         }
         .eprint-action-spacer {
             height: 5.75rem;
+        }
+        .archive-button-offset {
+            height: 1.15rem;
         }
         </style>
         """,
@@ -407,8 +403,15 @@ def _apply_paper_widgets(paper: dict, archive_preview: bool = False) -> tuple[di
     match_level = paper.get("match_level", "Weak Match")
     relevance_score = int(paper.get("relevance_score", 0) or 0)
     paper_direction = _paper_direction(paper)
+    selected_key = _widget_key("selected", paper)
+    selected = bool(st.session_state.get(selected_key, paper.get("selected", False)))
 
-    card_prefix = "preview_card" if archive_preview else "card"
+    if archive_preview:
+        card_prefix = "preview_card"
+    elif selected:
+        card_prefix = "selected_card"
+    else:
+        card_prefix = "card"
     archive_to_here = False
     with st.container(border=True, key=_widget_key(card_prefix, paper)):
         if archive_preview:
@@ -459,10 +462,17 @@ def _apply_paper_widgets(paper: dict, archive_preview: bool = False) -> tuple[di
                 unsafe_allow_html=True,
             )
         with pick_col:
-            selected = st.checkbox(
-                "收录",
-                value=bool(paper.get("selected", False)),
-                key=_widget_key("selected", paper),
+            if st.button(
+                "取消收录" if selected else "收录",
+                use_container_width=True,
+                key=_widget_key("toggle_selected", paper),
+            ):
+                st.session_state[selected_key] = not selected
+                st.rerun()
+            selected = bool(st.session_state.get(selected_key, selected))
+            st.markdown(
+                '<div class="archive-button-offset"></div>',
+                unsafe_allow_html=True,
             )
             archive_to_here = st.button(
                 "归档到此",
