@@ -45,11 +45,12 @@ AI 排序使用 Settings 页配置的 OpenAI-compatible chat completions API。�
 
 `Flow` 是每日工作的入口，负责抓取论文、填写兴趣方向、审核 Prompt 并触发 AI 筛选。
 
-- `Raw papers`：显示 `local/data/papers_raw.json` 里已有多少篇原始论文。
+- `All fetched papers`：显示历史上已经 Fetch 过的唯一论文总数。
+- `Raw papers`：显示本轮待 AI 筛选的新论文数量；AI 筛选完成后会归零。
 - `Review candidates`：显示 `local/data/review_candidates.json` 里已有多少篇待审核论文。
 - `Selected`：显示 `local/data/selected.json` 里已经勾选了多少篇论文。
 - `Archived`：显示 `local/data/archived.json` 里已经人工归档了多少篇论文。
-- `Fetch ePrint`：从 `https://eprint.iacr.org/days/31` 抓取近 31 天更新的 ePrint 论文，写入 `local/data/papers_raw.json`。
+- `Fetch ePrint`：从 `https://eprint.iacr.org/days/31` 抓取近 31 天更新的 ePrint 论文，记录精确 Fetch 时间，历史论文写入 `local/data/papers_fetched.json`，新增且未筛选论文写入 `local/data/papers_raw.json`。
 - `感兴趣方向`：只填写你关心的方向、关键词或排除偏好，不需要手写完整 Prompt。
 - `AI 筛选`：先用本地关键词预筛，再调用 Settings 中配置的 AI API，使用所选 DeepSeek 模型精筛论文，并写入 `local/data/review_candidates.json`。
 - `Prompt 预览`：展示自动生成的筛选 Prompt。点击 `AI 筛选` 时，程序会把这段 Prompt 和预筛后的论文摘要 JSON 一起发送给 API。
@@ -101,7 +102,7 @@ Copy-Item .env.example local/.env
 - `ZOTERO_LIBRARY_ID` 和 `ZOTERO_API_KEY` 只在正式写入 Zotero 时需要。
 - `AI_BASE_URL` 和 `AI_API_KEY` 用于 Flow 页的 AI 筛选。
 - `AI_MODEL` 可选 `deepseek-v4-flash` 或 `deepseek-v4-pro`，默认 `deepseek-v4-flash`。
-- `AI_BATCH_SIZE` 默认 `10`，用于把论文拆成小批次调用 API，避免大请求超时。
+- `AI_BATCH_SIZE` 默认 `10`，用于把论文拆成小批次调用 API；网页 Settings 页不再提供手动修改入口。
 - `AI_TIMEOUT_SECONDS` 默认 `240`，用于控制每个批次的请求超时。
 - `AI_PREFILTER_ENABLED` 默认 `true`，开启本地关键词预筛。
 - `AI_MAX_PAPERS` 默认 `80`，限制预筛后最多交给 AI 的论文数。
@@ -131,7 +132,10 @@ Copy-Item .env.example local/.env
 
 ## Data Files
 
-- `local/data/papers_raw.json`: ePrint 原始元数据。
+- `local/data/papers_fetched.json`: 历史 Fetch 到的唯一 ePrint 原始元数据。
+- `local/data/fetch_history.json`: 每次 Fetch 的精确时间、模式、新增数量和重复数量。
+- `local/data/papers_raw.json`: 本轮新增且尚未 AI 筛选的 ePrint 原始元数据。
+- `local/data/ai_screening_state.json`: 当前兴趣方向下已经 AI 筛选过的论文 ID。
 - `local/data/interest_direction.md`: Flow 页保存的个人兴趣方向。
 - `local/data/ai_rank_prompt.md`: Flow 页保存的 AI 筛选 Prompt 预览。
 - `local/data/review_candidates.json`: 中文摘要、匹配等级、推荐标签、筛选理由。

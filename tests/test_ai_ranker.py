@@ -73,9 +73,55 @@ class AiRankerTests(unittest.TestCase):
             self.assertEqual(calls, [10, 10, 5])
             self.assertGreater(progress[0][0], 0)
             self.assertLess(progress[0][0], 1)
-            self.assertIn("Requesting AI batch 1/3", progress[0][3])
+            self.assertIn("AI 筛选中", progress[0][3])
+            self.assertIn("%", progress[0][3])
             self.assertEqual(len(ranked), 3)
             self.assertEqual(read_json(output_path)["count"], 3)
+
+    def test_rank_papers_skips_already_screened_for_same_interest(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_path = root / "raw.json"
+            output_path = root / "candidates.json"
+            state_path = root / "ai_screening_state.json"
+            write_json(
+                input_path,
+                {
+                    "count": 2,
+                    "papers": [
+                        {"eprint_id": "2026/1", "title": "Old Lattice", "abstract": "LWE", "updated": "2026-05-09"},
+                        {"eprint_id": "2026/2", "title": "New Lattice", "abstract": "LWE", "updated": "2026-05-10"},
+                    ],
+                },
+            )
+            write_json(
+                state_path,
+                {
+                    "interest_direction": "lattice",
+                    "screened_ids": ["2026/1"],
+                    "papers": {},
+                },
+            )
+            calls = []
+
+            def fake_call(settings, prompt, raw_payload, use_response_format=True):
+                calls.append([paper["eprint_id"] for paper in raw_payload["papers"]])
+                return '{"count": 1, "papers": [{"eprint_id": "2026/2", "chinese_summary": "相关", "match_level": "Strong Match", "relevance_score": 90, "tags": ["ePrint", "Lattice"], "reason": "命中 lattice", "selected": false, "note": ""}]}'
+
+            settings = AppSettings(ai_api_key="key", ai_batch_size=10)
+            with patch("eprint_flow.ai_ranker._call_chat_completion", side_effect=fake_call):
+                ranked = rank_papers_with_ai(
+                    input_path,
+                    output_path,
+                    interest_direction="lattice",
+                    settings=settings,
+                    prefilter_keywords=None,
+                    screening_state_path=state_path,
+                )
+
+            self.assertEqual(calls, [["2026/2"]])
+            self.assertEqual([paper["eprint_id"] for paper in ranked], ["2026/2"])
+            self.assertEqual(read_json(state_path)["screened_ids"], ["2026/1", "2026/2"])
 
     def test_prefilter_sends_all_candidates_to_ai(self):
         raw_payload = {

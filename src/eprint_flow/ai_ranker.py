@@ -12,7 +12,7 @@ import requests
 
 from .config import AppSettings, load_settings
 from .jsonio import read_json, write_json
-from .paths import PREFILTER_KEYWORDS, RAW_PAPERS, REVIEW_CANDIDATES
+from .paths import AI_SCREENING_STATE, PREFILTER_KEYWORDS, RAW_PAPERS, REVIEW_CANDIDATES
 from .ranker import INTEREST_PROFILE, heuristic_rank
 
 
@@ -230,7 +230,7 @@ def _call_chat_completion(
     except requests.Timeout as exc:
         raise RuntimeError(
             f"AI API request timed out after {settings.ai_timeout_seconds}s. "
-            "Try a smaller AI batch size or a larger timeout in Settings."
+            "Try a larger timeout in Settings."
         ) from exc
     if response.status_code in {400, 422} and use_response_format:
         return _call_chat_completion(settings, prompt, raw_payload, use_response_format=False)
@@ -320,6 +320,89 @@ def _dedupe_by_eprint_id(papers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if eprint_id:
             deduped[eprint_id] = paper
     return list(deduped.values())
+
+
+def _paper_ids(papers: list[dict[str, Any]]) -> list[str]:
+    return [
+        str(paper.get("eprint_id", "")).strip()
+        for paper in papers
+        if str(paper.get("eprint_id", "")).strip()
+    ]
+
+
+def _merge_unique_by_eprint_id(existing: list[dict[str, Any]], updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    anonymous: list[dict[str, Any]] = []
+    for paper in existing + updates:
+        eprint_id = str(paper.get("eprint_id", "")).strip()
+        if not eprint_id:
+            anonymous.append(paper)
+            continue
+        merged[eprint_id] = paper
+    return anonymous + list(merged.values())
+
+
+def load_ai_screened_ids(
+    interest_direction: str | None = None,
+    path: Path = AI_SCREENING_STATE,
+) -> set[str]:
+    payload = read_json(path, default={})
+    if not isinstance(payload, dict):
+        return set()
+    saved_interest = str(payload.get("interest_direction", "") or "").strip()
+    active_interest = str(interest_direction or "").strip()
+    if saved_interest and saved_interest != active_interest:
+        return set()
+    raw_ids = payload.get("screened_ids", [])
+    if not isinstance(raw_ids, list):
+        return set()
+    return {str(eprint_id).strip() for eprint_id in raw_ids if str(eprint_id).strip()}
+
+
+def record_ai_screening(
+    raw_papers: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    interest_direction: str | None = None,
+    path: Path = AI_SCREENING_STATE,
+) -> None:
+    active_interest = str(interest_direction or "").strip()
+    payload = read_json(path, default={})
+    if not isinstance(payload, dict) or str(payload.get("interest_direction", "") or "").strip() != active_interest:
+        payload = {"interest_direction": active_interest, "screened_ids": [], "papers": {}}
+
+    screened_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    existing_ids = {
+        str(eprint_id).strip()
+        for eprint_id in payload.get("screened_ids", [])
+        if str(eprint_id).strip()
+    }
+    candidate_ids = set(_paper_ids(candidates))
+    papers_meta = payload.get("papers", {})
+    if not isinstance(papers_meta, dict):
+        papers_meta = {}
+
+    for paper in raw_papers:
+        eprint_id = str(paper.get("eprint_id", "")).strip()
+        if not eprint_id:
+            continue
+        existing_ids.add(eprint_id)
+        papers_meta[eprint_id] = {
+            "screened_at": screened_at,
+            "kept": eprint_id in candidate_ids,
+            "updated": str(paper.get("updated", "") or ""),
+            "title": str(paper.get("title", "") or ""),
+        }
+
+    write_json(
+        path,
+        {
+            "interest_direction": active_interest,
+            "updated_at": screened_at,
+            "count": len(existing_ids),
+            "screened_ids": sorted(existing_ids),
+            "papers": papers_meta,
+        },
+    )
 
 
 def _truncate_text(value: object, max_chars: int) -> str:
@@ -453,18 +536,34 @@ def rank_papers_with_ai(
     prefilter_keywords: list[str] | None | object = _PREFILTER_KEYWORDS_UNSET,
     progress_callback: Callable[[float, int, int, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    screening_state_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     raw_payload = read_json(input_path)
     app_settings = settings or load_settings()
     prompt = build_ai_ranking_prompt(interest_direction)
     raw_meta, raw_papers = _paper_payload(raw_payload)
+    state_path = screening_state_path or (
+        AI_SCREENING_STATE if input_path == RAW_PAPERS else input_path.parent / "ai_screening_state.json"
+    )
+    screened_ids = load_ai_screened_ids(interest_direction=interest_direction, path=state_path)
+    unscreened_raw_papers = [
+        paper
+        for paper in raw_papers
+        if str(paper.get("eprint_id", "")).strip() not in screened_ids
+    ]
     raw_by_id = {str(paper.get("eprint_id", "")).strip(): paper for paper in raw_papers}
     active_prefilter_keywords = (
         load_prefilter_keywords(interest_direction=interest_direction)
         if prefilter_keywords is _PREFILTER_KEYWORDS_UNSET
         else prefilter_keywords
     )
-    screening_plan = plan_ai_screening(raw_payload, app_settings, active_prefilter_keywords)
+    screening_payload = {
+        **raw_meta,
+        "count": len(unscreened_raw_papers),
+        "skipped_already_screened": len(raw_papers) - len(unscreened_raw_papers),
+        "papers": unscreened_raw_papers,
+    }
+    screening_plan = plan_ai_screening(screening_payload, app_settings, active_prefilter_keywords)
     batches = _chunks(screening_plan.papers, app_settings.ai_batch_size)
     candidates: list[dict[str, Any]] = []
 
@@ -480,12 +579,14 @@ def rank_papers_with_ai(
             ],
         }
         if progress_callback:
-            progress_callback(index - 0.5, len(batches), len(candidates), f"Requesting AI batch {index}/{len(batches)}")
+            percent = int(((index - 0.5) / len(batches)) * 100) if batches else 100
+            progress_callback(index - 0.5, len(batches), len(candidates), f"AI 筛选中 {percent}%")
         content = _call_chat_completion(app_settings, prompt, batch_payload)
         ai_payload = parse_ai_json_response(content)
         candidates.extend(_normalize_candidates(batch_payload, ai_payload))
         if progress_callback:
-            progress_callback(index, len(batches), len(candidates), f"Completed AI batch {index}/{len(batches)}")
+            percent = int((index / len(batches)) * 100) if batches else 100
+            progress_callback(index, len(batches), len(candidates), f"AI 筛选中 {percent}%")
 
     candidates = _dedupe_by_eprint_id(candidates)
     candidates = [
@@ -495,5 +596,16 @@ def rank_papers_with_ai(
     candidates.sort(key=lambda item: str(item.get("updated", "")), reverse=True)
     candidates.sort(key=lambda item: -int(item.get("relevance_score", 0)))
     candidates.sort(key=lambda item: MATCH_ORDER.get(str(item.get("match_level")), 3))
-    write_json(output_path, {"count": len(candidates), "papers": candidates})
+    existing_candidates = _paper_payload(read_json(output_path, default={"papers": []}))[1]
+    merged_candidates = _merge_unique_by_eprint_id(existing_candidates, candidates)
+    merged_candidates.sort(key=lambda item: str(item.get("updated", "")), reverse=True)
+    merged_candidates.sort(key=lambda item: -int(item.get("relevance_score", 0) or 0))
+    merged_candidates.sort(key=lambda item: MATCH_ORDER.get(str(item.get("match_level")), 3))
+    write_json(output_path, {"count": len(merged_candidates), "papers": merged_candidates})
+    record_ai_screening(
+        unscreened_raw_papers,
+        candidates,
+        interest_direction=interest_direction,
+        path=state_path,
+    )
     return candidates

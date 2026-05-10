@@ -25,7 +25,6 @@ from eprint_flow.ai_ranker import (
 from eprint_flow.config import (
     AI_MODEL_OPTIONS,
     AppSettings,
-    DEFAULT_AI_BATCH_SIZE,
     DEFAULT_AI_MODEL,
     DEFAULT_AI_TIMEOUT_SECONDS,
     load_settings,
@@ -39,6 +38,8 @@ from eprint_flow.paths import (
     AI_PROMPT,
     ARCHIVED,
     DEFAULT_INTEREST_DIRECTION,
+    FETCHED_PAPERS,
+    FETCH_HISTORY,
     INTEREST_DIRECTION,
     RAW_PAPERS,
     REVIEW_CANDIDATES,
@@ -132,6 +133,44 @@ def _raw_paper_date_range(path: Path) -> str:
     if dates[0] == dates[-1]:
         return dates[0]
     return f"{dates[0]} - {dates[-1]}"
+
+
+def _latest_fetch_summary(path: Path = FETCH_HISTORY) -> str:
+    if not path.exists():
+        return ""
+    payload = read_json(path, default={"fetches": []})
+    entries = payload.get("fetches", []) if isinstance(payload, dict) else []
+    entries = [entry for entry in entries if isinstance(entry, dict)]
+    if not entries:
+        return ""
+    latest = entries[-1]
+    fetched_at = str(latest.get("fetched_at", "") or "")
+    mode = str(latest.get("mode", "") or "")
+    source_count = int(latest.get("source_count", 0) or 0)
+    new_count = int(latest.get("new_count", 0) or 0)
+    duplicate_count = int(latest.get("duplicate_count", 0) or 0)
+    return (
+        f"Last fetch: {fetched_at}"
+        f" · {mode}"
+        f" · source {source_count}"
+        f" · new {new_count}"
+        f" · seen {duplicate_count}"
+    )
+
+
+def _clear_raw_papers(path: Path = RAW_PAPERS) -> None:
+    payload = read_json(path, default={})
+    if not isinstance(payload, dict):
+        payload = {}
+    write_json(
+        path,
+        {
+            **{key: value for key, value in payload.items() if key != "papers"},
+            "screened_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "count": 0,
+            "papers": [],
+        },
+    )
 
 
 def _clear_loaded_candidates() -> None:
@@ -525,10 +564,15 @@ def _workflow_tab() -> None:
 
     st.subheader("Daily Flow")
     raw_count = _paper_count(RAW_PAPERS)
+    fetched_total = _paper_count(FETCHED_PAPERS)
     raw_date_range = _raw_paper_date_range(RAW_PAPERS)
+    latest_fetch_summary = _latest_fetch_summary()
     candidate_count = _paper_count(REVIEW_CANDIDATES)
     selected_count = _paper_count(SELECTED)
     archived_count = _paper_count(ARCHIVED)
+    st.caption(f"All fetched papers: {fetched_total}")
+    if latest_fetch_summary:
+        st.caption(latest_fetch_summary)
     raw_col, candidate_col, selected_col, archived_col = st.columns(4)
     with raw_col:
         st.metric("Raw papers", raw_count)
@@ -550,7 +594,9 @@ def _workflow_tab() -> None:
                 papers = fetch_recent_papers()
             _clear_loaded_candidates()
             st.session_state.fetch_success = True
-            st.session_state.fetch_success_message = f"Fetched {len(papers)} papers into {RAW_PAPERS}"
+            st.session_state.fetch_success_message = (
+                f"Fetched {len(papers)} new papers. Raw papers now has {_paper_count(RAW_PAPERS)} unscreened papers."
+            )
             st.rerun()
         except Exception as exc:
             st.error(f"Fetch failed: {exc}")
@@ -575,7 +621,7 @@ def _workflow_tab() -> None:
     saved_interest_direction = st.session_state.get("saved_interest_direction", DEFAULT_INTEREST_DIRECTION)
     interest_changed = interest_direction.strip() != saved_interest_direction.strip()
 
-    if st.button("Save", type="primary"):
+    if st.button("Save", type="primary", disabled=not interest_changed):
         was_interest_changed = interest_changed
         prompt_text = build_ai_ranking_prompt(interest_direction=interest_direction)
         INTEREST_DIRECTION.parent.mkdir(parents=True, exist_ok=True)
@@ -654,7 +700,8 @@ def _workflow_tab() -> None:
         kept = int(progress.get("kept") or 0)
         st.info(f"{message} 已保留 {kept} 篇。点击「停止筛选」会在当前批次完成后终止。")
         if total > 0:
-            st.progress(min(max(done / total, 0.0), 1.0), text=f"{done:g}/{total} batches")
+            ratio = min(max(done / total, 0.0), 1.0)
+            st.progress(ratio, text=f"{int(ratio * 100)}%")
         if st.button("停止筛选", type="secondary"):
             ai_job["cancel_event"].set()
             st.rerun()
@@ -664,10 +711,10 @@ def _workflow_tab() -> None:
         disabled_reason = ""
         if not RAW_PAPERS.exists():
             disabled_reason = "请先 Fetch ePrint。"
+        elif raw_count == 0:
+            disabled_reason = "没有新的论文需要筛选。"
         elif interest_changed:
             disabled_reason = "感兴趣方向已修改，请先 Save。"
-        elif not keywords:
-            disabled_reason = "本地预筛关键词尚未生成，请先 Save。"
         if disabled_reason:
             st.caption(f"AI 筛选暂不可用：{disabled_reason}")
         if st.button(
@@ -695,6 +742,9 @@ def _workflow_tab() -> None:
 
             def _run_screening() -> None:
                 try:
+                    if not load_prefilter_keywords(interest_direction=saved_interest_direction):
+                        generated = generate_prefilter_keywords(saved_interest_direction, settings=settings)
+                        save_prefilter_keywords(generated, saved_interest_direction)
                     papers = rank_papers_with_ai(
                         input_path=RAW_PAPERS,
                         output_path=REVIEW_CANDIDATES,
@@ -703,6 +753,7 @@ def _workflow_tab() -> None:
                         progress_callback=_progress,
                         cancel_check=job["cancel_event"].is_set,
                     )
+                    _clear_raw_papers()
                     job["result"] = papers
                     job["error"] = None
                 except Exception as exc:
@@ -992,23 +1043,13 @@ def _settings_tab() -> None:
             if settings.ai_model in AI_MODEL_OPTIONS
             else AI_MODEL_OPTIONS.index(DEFAULT_AI_MODEL),
         )
-        ai_col1, ai_col2 = st.columns(2)
-        with ai_col1:
-            ai_batch_size = st.number_input(
-                "AI batch size",
-                min_value=1,
-                max_value=50,
-                value=settings.ai_batch_size or DEFAULT_AI_BATCH_SIZE,
-                step=1,
-            )
-        with ai_col2:
-            ai_timeout_seconds = st.number_input(
-                "AI timeout seconds",
-                min_value=30,
-                max_value=900,
-                value=settings.ai_timeout_seconds or DEFAULT_AI_TIMEOUT_SECONDS,
-                step=30,
-            )
+        ai_timeout_seconds = st.number_input(
+            "AI timeout seconds",
+            min_value=30,
+            max_value=900,
+            value=settings.ai_timeout_seconds or DEFAULT_AI_TIMEOUT_SECONDS,
+            step=30,
+        )
         st.markdown("#### Obsidian")
         obsidian_vault = st.text_input(
             "Vault path",
@@ -1026,7 +1067,7 @@ def _settings_tab() -> None:
                     ai_base_url=ai_base_url,
                     ai_api_key=ai_api_key,
                     ai_model=ai_model,
-                    ai_batch_size=int(ai_batch_size),
+                    ai_batch_size=settings.ai_batch_size,
                     ai_timeout_seconds=int(ai_timeout_seconds),
                     ai_prefilter_enabled=True,
                     ai_max_papers=settings.ai_max_papers,
@@ -1044,7 +1085,6 @@ def _settings_tab() -> None:
         f"AI {current.ai_base_url or '-'} · "
         f"Key {mask_secret(current.ai_api_key) or '-'} · "
         f"Model {current.ai_model} · "
-        f"Batch {current.ai_batch_size} · "
         f"Timeout {current.ai_timeout_seconds}s · "
         "Prefilter always on · "
         f"Obsidian {current.obsidian_vault or '-'}"
