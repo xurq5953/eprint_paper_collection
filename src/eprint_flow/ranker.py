@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .jsonio import read_json, write_json
+from .paper_dedupe import dedupe_papers
 from .paths import DEFAULT_INTEREST_DIRECTION, RAW_PAPERS, REVIEW_CANDIDATES
 
 
@@ -161,11 +162,11 @@ def rank_papers(
     payload = read_json(input_path)
     papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
 
-    ranked = [
+    ranked = dedupe_papers([
         ranked_paper
         for paper in papers
         if (ranked_paper := heuristic_rank(paper).as_dict()).get("relevance_score", 0) > 0
-    ]
+    ])
     ranked.sort(key=lambda item: item.get("updated", ""), reverse=True)
     ranked.sort(key=lambda item: -int(item.get("relevance_score", 0)))
     ranked.sort(key=lambda item: {"Strong Match": 0, "Possible Match": 1, "Weak Match": 2}.get(item["match_level"], 3))

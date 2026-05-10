@@ -12,7 +12,14 @@ import requests
 
 from .config import AppSettings, load_settings
 from .jsonio import read_json, write_json
-from .paths import AI_SCREENING_STATE, PREFILTER_KEYWORDS, RAW_PAPERS, REVIEW_CANDIDATES
+from .paper_dedupe import (
+    dedupe_papers,
+    merge_unique_papers,
+    paper_key,
+    paper_key_set,
+    papers_from_payload,
+)
+from .paths import AI_SCREENING_STATE, ARCHIVED, PREFILTER_KEYWORDS, RAW_PAPERS, REVIEW_CANDIDATES, SELECTED
 from .ranker import INTEREST_PROFILE, heuristic_rank
 
 
@@ -306,7 +313,7 @@ def _paper_payload(raw_payload: Any) -> tuple[dict[str, Any], list[dict[str, Any
         meta = {}
     if not isinstance(papers, list):
         raise ValueError("Input papers JSON must be a list or an object with a papers list")
-    return meta, [paper for paper in papers if isinstance(paper, dict)]
+    return meta, dedupe_papers(paper for paper in papers if isinstance(paper, dict))
 
 
 def _chunks(papers: list[dict[str, Any]], size: int) -> list[list[dict[str, Any]]]:
@@ -314,12 +321,7 @@ def _chunks(papers: list[dict[str, Any]], size: int) -> list[list[dict[str, Any]
 
 
 def _dedupe_by_eprint_id(papers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    deduped: dict[str, dict[str, Any]] = {}
-    for paper in papers:
-        eprint_id = str(paper.get("eprint_id", "")).strip()
-        if eprint_id:
-            deduped[eprint_id] = paper
-    return list(deduped.values())
+    return dedupe_papers(paper for paper in papers if str(paper.get("eprint_id", "")).strip())
 
 
 def _paper_ids(papers: list[dict[str, Any]]) -> list[str]:
@@ -331,15 +333,22 @@ def _paper_ids(papers: list[dict[str, Any]]) -> list[str]:
 
 
 def _merge_unique_by_eprint_id(existing: list[dict[str, Any]], updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    merged: dict[str, dict[str, Any]] = {}
-    anonymous: list[dict[str, Any]] = []
-    for paper in existing + updates:
-        eprint_id = str(paper.get("eprint_id", "")).strip()
-        if not eprint_id:
-            anonymous.append(paper)
-            continue
-        merged[eprint_id] = paper
-    return anonymous + list(merged.values())
+    return merge_unique_papers(existing, updates)
+
+
+def _review_status_keys(output_path: Path) -> set[str]:
+    if output_path == REVIEW_CANDIDATES:
+        selected_path = SELECTED
+        archived_path = ARCHIVED
+    else:
+        selected_path = output_path.parent / "selected.json"
+        archived_path = output_path.parent / "archived.json"
+    return paper_key_set(
+        [
+            *papers_from_payload(read_json(selected_path, default={"papers": []})),
+            *papers_from_payload(read_json(archived_path, default={"papers": []})),
+        ]
+    )
 
 
 def load_ai_screened_ids(
@@ -538,6 +547,8 @@ def rank_papers_with_ai(
     cancel_check: Callable[[], bool] | None = None,
     screening_state_path: Path | None = None,
 ) -> list[dict[str, Any]]:
+    input_path = Path(input_path)
+    output_path = Path(output_path)
     raw_payload = read_json(input_path)
     app_settings = settings or load_settings()
     prompt = build_ai_ranking_prompt(interest_direction)
@@ -598,6 +609,10 @@ def rank_papers_with_ai(
     candidates.sort(key=lambda item: MATCH_ORDER.get(str(item.get("match_level")), 3))
     existing_candidates = _paper_payload(read_json(output_path, default={"papers": []}))[1]
     merged_candidates = _merge_unique_by_eprint_id(existing_candidates, candidates)
+    assigned_elsewhere = _review_status_keys(output_path)
+    merged_candidates = [
+        paper for paper in merged_candidates if paper_key(paper) not in assigned_elsewhere
+    ]
     merged_candidates.sort(key=lambda item: str(item.get("updated", "")), reverse=True)
     merged_candidates.sort(key=lambda item: -int(item.get("relevance_score", 0) or 0))
     merged_candidates.sort(key=lambda item: MATCH_ORDER.get(str(item.get("match_level")), 3))

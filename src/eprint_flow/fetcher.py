@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -9,7 +10,24 @@ import requests
 from bs4 import BeautifulSoup, Tag
 
 from .jsonio import read_json, write_json
-from .paths import FETCHED_PAPERS, FETCH_HISTORY, RAW_PAPERS
+from .paper_dedupe import (
+    build_or_update_dedupe_index,
+    dedupe_papers,
+    keep_new_papers,
+    merge_unique_papers,
+    paper_key,
+    paper_key_set,
+    papers_from_payload,
+)
+from .paths import (
+    ARCHIVED,
+    FETCHED_PAPERS,
+    FETCH_HISTORY,
+    PAPER_DEDUPE_INDEX,
+    RAW_PAPERS,
+    REVIEW_CANDIDATES,
+    SELECTED,
+)
 
 
 EPRINT_DAYS_URL = "https://eprint.iacr.org/days/31"
@@ -83,10 +101,7 @@ def parse_days_page(html: str) -> list[dict[str, Any]]:
             }
         )
 
-    deduped: dict[str, dict[str, Any]] = {}
-    for paper in papers:
-        deduped[paper["eprint_id"]] = paper
-    return list(deduped.values())
+    return dedupe_papers(papers)
 
 
 def _next_page_url(html: str, current_url: str) -> str | None:
@@ -119,27 +134,8 @@ def _parse_timestamp(value: object) -> datetime | None:
         return None
 
 
-def _papers_from_payload(payload: object) -> list[dict[str, Any]]:
-    papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
-    if not isinstance(papers, list):
-        return []
-    return [paper for paper in papers if isinstance(paper, dict)]
-
-
 def _paper_id(paper: dict[str, Any]) -> str:
     return str(paper.get("eprint_id", "")).strip()
-
-
-def _merge_unique_papers(existing: list[dict[str, Any]], updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    merged: dict[str, dict[str, Any]] = {}
-    anonymous: list[dict[str, Any]] = []
-    for paper in existing + updates:
-        eprint_id = _paper_id(paper)
-        if not eprint_id:
-            anonymous.append(paper)
-            continue
-        merged[eprint_id] = paper
-    return anonymous + list(merged.values())
 
 
 def _load_fetch_entries(path=FETCH_HISTORY) -> list[dict[str, Any]]:
@@ -155,11 +151,34 @@ def last_fetch_at(path=FETCH_HISTORY) -> datetime | None:
     return max(timestamps) if timestamps else None
 
 
+def _status_paths_for_raw(output_path: Path) -> tuple[Path, Path, Path]:
+    if output_path == RAW_PAPERS:
+        return REVIEW_CANDIDATES, SELECTED, ARCHIVED
+    root = output_path.parent
+    return root / "review_candidates.json", root / "selected.json", root / "archived.json"
+
+
+def _index_path_for(output_path: Path, library_path: Path) -> Path:
+    if output_path == RAW_PAPERS and library_path == FETCHED_PAPERS:
+        return PAPER_DEDUPE_INDEX
+    return output_path.parent / "paper_dedupe_index.json"
+
+
+def _load_status_papers(paths: tuple[Path, ...]) -> list[dict[str, Any]]:
+    papers: list[dict[str, Any]] = []
+    for path in paths:
+        papers.extend(papers_from_payload(read_json(path, default={"papers": []})))
+    return papers
+
+
 def fetch_recent_papers(
     output_path=RAW_PAPERS,
     library_path=FETCHED_PAPERS,
     history_path=FETCH_HISTORY,
 ) -> list[dict[str, Any]]:
+    output_path = Path(output_path)
+    library_path = Path(library_path)
+    history_path = Path(history_path)
     session = requests.Session()
     url: str | None = EPRINT_DAYS_URL
     papers_by_id: dict[str, dict[str, Any]] = {}
@@ -180,16 +199,25 @@ def fetch_recent_papers(
             papers_by_id[paper["eprint_id"]] = paper
         url = _next_page_url(response.text, url)
 
-    papers = list(papers_by_id.values())
+    papers = dedupe_papers(papers_by_id.values())
     if not papers:
         raise RuntimeError("No papers parsed from ePrint /days/31; page structure may have changed.")
 
-    existing_library = _papers_from_payload(read_json(library_path, default={"papers": []}))
-    existing_raw = _papers_from_payload(read_json(output_path, default={"papers": []}))
-    known_ids = {_paper_id(paper) for paper in existing_library if _paper_id(paper)}
-    new_papers = [paper for paper in papers if _paper_id(paper) and _paper_id(paper) not in known_ids]
-    merged_library = _merge_unique_papers(existing_library, papers)
-    pending_raw = _merge_unique_papers(existing_raw, new_papers)
+    existing_library = papers_from_payload(read_json(library_path, default={"papers": []}))
+    existing_raw = papers_from_payload(read_json(output_path, default={"papers": []}))
+    seen_before_fetch = paper_key_set(existing_library)
+    visible_status_keys = paper_key_set(_load_status_papers(_status_paths_for_raw(output_path)))
+    new_papers = [
+        paper
+        for paper in keep_new_papers(papers, seen_before_fetch)
+        if paper_key(paper) not in visible_status_keys
+    ]
+    merged_library = merge_unique_papers(existing_library, papers)
+    pending_raw = merge_unique_papers(existing_raw, new_papers)
+    build_or_update_dedupe_index(
+        {"all_fetched": merged_library, "raw": pending_raw},
+        path=_index_path_for(output_path, library_path),
+    )
 
     updated_dates = sorted(
         str(paper.get("updated", "")).strip()

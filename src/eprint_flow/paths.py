@@ -18,6 +18,7 @@ AI_SCREENING_STATE = DATA_DIR / "ai_screening_state.json"
 AI_PROMPT = DATA_DIR / "ai_rank_prompt.md"
 INTEREST_DIRECTION = DATA_DIR / "interest_direction.md"
 PREFILTER_KEYWORDS = DATA_DIR / "prefilter_keywords.json"
+PAPER_DEDUPE_INDEX = DATA_DIR / "paper_dedupe_index.json"
 DEFAULT_INTEREST_DIRECTION = "示例方向：后量子密码、全同态加密、零知识证明。"
 
 DEFAULT_VAULT = Path.home() / "Documents" / "Obsidian Vault"

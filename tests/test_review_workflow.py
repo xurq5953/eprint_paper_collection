@@ -16,8 +16,18 @@ class ReviewWorkflowTests(unittest.TestCase):
             root = Path(tmp)
             candidates = root / "review_candidates.json"
             selected = root / "selected.json"
+            archived = root / "archived.json"
+            raw = root / "papers_raw.json"
             state = root / "review_state.json"
             write_json(selected, {"count": 1, "papers": [{"eprint_id": "2026/0", "title": "Existing"}]})
+            write_json(
+                archived,
+                {"count": 2, "papers": [{"eprint_id": "2026/1"}, {"eprint_id": "2026/2"}]},
+            )
+            write_json(
+                raw,
+                {"count": 2, "papers": [{"eprint_id": "2026/1"}, {"eprint_id": "2026/2"}]},
+            )
 
             selected_count, remaining_count = _save_review_rows(
                 [
@@ -27,6 +37,8 @@ class ReviewWorkflowTests(unittest.TestCase):
                 candidates,
                 selected,
                 state,
+                archived,
+                raw,
             )
 
             self.assertEqual(selected_count, 2)
@@ -37,6 +49,8 @@ class ReviewWorkflowTests(unittest.TestCase):
                 [paper["eprint_id"] for paper in read_json(selected)["papers"]],
                 ["2026/0", "2026/1"],
             )
+            self.assertEqual(read_json(archived)["papers"], [])
+            self.assertEqual(read_json(raw)["papers"], [])
 
     def test_archive_preview_archives_to_target_and_skips_selected(self):
         visible_rows = [
@@ -65,8 +79,12 @@ class ReviewWorkflowTests(unittest.TestCase):
             root = Path(tmp)
             candidates = root / "review_candidates.json"
             archived = root / "archived.json"
+            selected = root / "selected.json"
+            raw = root / "papers_raw.json"
             state = root / "review_state.json"
             write_json(archived, {"count": 1, "papers": [{"eprint_id": "2026/1", "title": "Old"}]})
+            write_json(selected, {"count": 1, "papers": [{"eprint_id": "2026/2", "title": "Selected"}]})
+            write_json(raw, {"count": 2, "papers": [{"eprint_id": "2026/1"}, {"eprint_id": "2026/3"}]})
 
             archived_count, remaining_count = _archive_review_rows(
                 [
@@ -78,6 +96,8 @@ class ReviewWorkflowTests(unittest.TestCase):
                 candidates,
                 archived,
                 state,
+                selected,
+                raw,
             )
 
             self.assertEqual(archived_count, 1)
@@ -90,6 +110,7 @@ class ReviewWorkflowTests(unittest.TestCase):
             self.assertEqual(len(archived_payload), 1)
             self.assertEqual(archived_payload[0]["title"], "New")
             self.assertIn("archived_at", archived_payload[0])
+            self.assertEqual([paper["eprint_id"] for paper in read_json(raw)["papers"]], [])
 
 
 if __name__ == "__main__":

@@ -34,6 +34,15 @@ from eprint_flow.config import (
 from eprint_flow.fetcher import fetch_recent_papers
 from eprint_flow.jsonio import read_json, write_json
 from eprint_flow.obsidian import update_obsidian
+from eprint_flow.paper_dedupe import (
+    dedupe_papers,
+    merge_unique_papers,
+    paper_key,
+    paper_key_set,
+    papers_from_payload,
+    reconcile_status_lists,
+    remove_paper_keys,
+)
 from eprint_flow.paths import (
     AI_PROMPT,
     ARCHIVED,
@@ -87,10 +96,7 @@ def _args() -> argparse.Namespace:
 
 
 def _papers_from_payload(payload: object) -> list[dict]:
-    papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
-    if not isinstance(papers, list):
-        return []
-    return [paper for paper in papers if isinstance(paper, dict)]
+    return papers_from_payload(payload)
 
 
 def _load_papers(path: Path) -> list[dict]:
@@ -98,6 +104,7 @@ def _load_papers(path: Path) -> list[dict]:
 
 
 def _write_papers(path: Path, papers: list[dict]) -> None:
+    papers = dedupe_papers(papers)
     write_json(path, {"count": len(papers), "papers": papers})
 
 
@@ -210,15 +217,16 @@ def _eprint_id(paper: dict) -> str:
 
 
 def _merge_unique_by_eprint_id(existing: list[dict], updates: list[dict]) -> list[dict]:
-    merged: dict[str, dict] = {}
-    anonymous: list[dict] = []
-    for paper in existing + updates:
-        eprint_id = _eprint_id(paper)
-        if not eprint_id:
-            anonymous.append(paper)
-            continue
-        merged[eprint_id] = paper
-    return anonymous + list(merged.values())
+    return merge_unique_papers(existing, updates)
+
+
+def _sibling_data_path(path: Path, filename: str) -> Path:
+    return path.parent / filename
+
+
+def _write_if_present(path: Path, papers: list[dict]) -> None:
+    if path.exists() or papers:
+        _write_papers(path, papers)
 
 
 def _save_review_rows(
@@ -226,14 +234,24 @@ def _save_review_rows(
     candidates_path: Path,
     selected_path: Path,
     state_path: Path,
+    archived_path: Path | None = None,
+    raw_path: Path | None = None,
 ) -> tuple[int, int]:
-    normalized = [_normalize_row(row) for row in rows]
+    archived_path = archived_path or _sibling_data_path(selected_path, "archived.json")
+    raw_path = raw_path or _sibling_data_path(selected_path, "papers_raw.json")
+    normalized = dedupe_papers([_normalize_row(row) for row in rows])
     selected = [row for row in normalized if row.get("selected")]
     remaining = [row for row in normalized if not row.get("selected")]
     merged_selected = _merge_unique_by_eprint_id(_load_papers(selected_path), selected)
+    selected_keys = paper_key_set(merged_selected)
+    remaining = [paper for paper in remaining if paper_key(paper) not in selected_keys]
+    candidate_keys = paper_key_set(remaining)
+    occupied_keys = selected_keys | candidate_keys
     _write_papers(candidates_path, remaining)
     _write_papers(state_path, remaining)
     _write_papers(selected_path, merged_selected)
+    _write_if_present(archived_path, remove_paper_keys(_load_papers(archived_path), occupied_keys))
+    _write_if_present(raw_path, remove_paper_keys(_load_papers(raw_path), occupied_keys))
     return len(merged_selected), len(remaining)
 
 
@@ -255,21 +273,58 @@ def _archive_review_rows(
     candidates_path: Path,
     archived_path: Path,
     state_path: Path,
+    selected_path: Path | None = None,
+    raw_path: Path | None = None,
 ) -> tuple[int, int]:
+    selected_path = selected_path or _sibling_data_path(archived_path, "selected.json")
+    raw_path = raw_path or _sibling_data_path(archived_path, "papers_raw.json")
     archive_id_set = {str(eprint_id).strip() for eprint_id in archive_ids if str(eprint_id).strip()}
-    normalized = [_normalize_row(row) for row in rows]
+    normalized = dedupe_papers([_normalize_row(row) for row in rows])
+    selected_keys = paper_key_set(_load_papers(selected_path))
     archived_at = datetime.now(timezone.utc).isoformat()
     to_archive = [
         {**row, "selected": False, "archived_at": archived_at}
         for row in normalized
-        if _eprint_id(row) in archive_id_set and not row.get("selected")
+        if _eprint_id(row) in archive_id_set and not row.get("selected") and paper_key(row) not in selected_keys
     ]
     remaining = [row for row in normalized if _eprint_id(row) not in {_eprint_id(paper) for paper in to_archive}]
     merged_archived = _merge_unique_by_eprint_id(_load_papers(archived_path), to_archive)
+    candidate_keys = paper_key_set(remaining)
+    merged_archived = remove_paper_keys(merged_archived, selected_keys | candidate_keys)
+    archived_keys = paper_key_set(merged_archived)
     _write_papers(candidates_path, remaining)
     _write_papers(state_path, remaining)
     _write_papers(archived_path, merged_archived)
+    _write_if_present(raw_path, remove_paper_keys(_load_papers(raw_path), selected_keys | candidate_keys | archived_keys))
     return len(to_archive), len(remaining)
+
+
+def _reconcile_visible_status_files(
+    candidates_path: Path,
+    selected_path: Path,
+    archived_path: Path,
+    state_path: Path,
+    raw_path: Path = RAW_PAPERS,
+) -> None:
+    reconciled = reconcile_status_lists(
+        {
+            "selected": _load_papers(selected_path),
+            "review_candidates": _load_papers(candidates_path),
+            "archived": _load_papers(archived_path),
+            "raw": _load_papers(raw_path),
+        }
+    )
+    _write_if_changed(selected_path, reconciled["selected"])
+    _write_if_changed(candidates_path, reconciled["review_candidates"])
+    _write_if_changed(archived_path, reconciled["archived"])
+    _write_if_changed(raw_path, reconciled["raw"])
+    _write_if_changed(state_path, reconciled["review_candidates"])
+
+
+def _write_if_changed(path: Path, papers: list[dict]) -> None:
+    current = _load_papers(path)
+    if current != papers:
+        _write_papers(path, papers)
 
 
 def _inject_style() -> None:
@@ -858,6 +913,8 @@ def _review_tab(candidates_path: Path, selected_path: Path, archived_path: Path,
                         candidates_path,
                         archived_path,
                         state_path,
+                        selected_path,
+                        RAW_PAPERS,
                     )
                     remaining_ids = {
                         _eprint_id(paper)
@@ -887,6 +944,8 @@ def _review_tab(candidates_path: Path, selected_path: Path, archived_path: Path,
                         candidates_path,
                         selected_path,
                         state_path,
+                        archived_path,
+                        RAW_PAPERS,
                     )
                     remaining_ids = {
                         _eprint_id(paper)
@@ -1099,6 +1158,7 @@ def main() -> None:
     state_path = Path(args.state)
 
     st.set_page_config(page_title="ePrint量子速读", layout="wide")
+    _reconcile_visible_status_files(candidates_path, selected_path, archived_path, state_path)
     _inject_style()
     st.title("ePrint量子速读")
     flow_page, review_page, selected_page, import_page, settings_page = st.tabs(

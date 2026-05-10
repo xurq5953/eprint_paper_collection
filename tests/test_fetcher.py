@@ -92,12 +92,77 @@ class FetcherTests(unittest.TestCase):
 
             self.assertEqual([paper["eprint_id"] for paper in new_papers], ["2026/2"])
             self.assertEqual([paper["eprint_id"] for paper in read_json(raw_path)["papers"]], ["2026/2"])
+            self.assertEqual(
+                [paper["eprint_id"] for paper in read_json(library_path)["papers"]],
+                ["2026/1", "2026/2"],
+            )
             self.assertEqual(read_json(raw_path)["mode"], "incremental")
             self.assertEqual(read_json(raw_path)["new_count"], 1)
             self.assertEqual(read_json(library_path)["count"], 2)
+            self.assertEqual(read_json(root / "paper_dedupe_index.json")["count"], 2)
             latest_fetch = read_json(history_path)["fetches"][-1]
             self.assertEqual(latest_fetch["new_paper_ids"], ["2026/2"])
             self.assertEqual(latest_fetch["duplicate_count"], 1)
+
+    def test_fetch_keeps_raw_when_new_paper_is_added_to_all_fetched(self):
+        class FakeResponse:
+            text = '<div class="paperList">' + _paper_html("2026/7", "Fresh Paper") + "</div>"
+
+            def raise_for_status(self):
+                return None
+
+        class FakeSession:
+            def get(self, url, timeout):
+                return FakeResponse()
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_path = root / "raw.json"
+            library_path = root / "library.json"
+            history_path = root / "history.json"
+
+            with patch("eprint_flow.fetcher.requests.Session", return_value=FakeSession()), patch(
+                "eprint_flow.fetcher._utc_now",
+                return_value=datetime(2026, 5, 10, 12, 0, tzinfo=timezone.utc),
+            ):
+                new_papers = fetch_recent_papers(raw_path, library_path, history_path)
+
+            self.assertEqual([paper["eprint_id"] for paper in new_papers], ["2026/7"])
+            self.assertEqual([paper["eprint_id"] for paper in read_json(raw_path)["papers"]], ["2026/7"])
+            self.assertEqual([paper["eprint_id"] for paper in read_json(library_path)["papers"]], ["2026/7"])
+
+    def test_fetch_dedupes_existing_raw_and_source_duplicates(self):
+        class FakeResponse:
+            text = (
+                '<div class="paperList">'
+                + _paper_html("2026/8", "Fresh Paper")
+                + _paper_html("2026/8", "Fresh Paper Updated")
+                + "</div>"
+            )
+
+            def raise_for_status(self):
+                return None
+
+        class FakeSession:
+            def get(self, url, timeout):
+                return FakeResponse()
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_path = root / "raw.json"
+            library_path = root / "library.json"
+            history_path = root / "history.json"
+            write_json(raw_path, {"count": 1, "papers": [{"eprint_id": "2026/8", "title": "Old Raw"}]})
+
+            with patch("eprint_flow.fetcher.requests.Session", return_value=FakeSession()), patch(
+                "eprint_flow.fetcher._utc_now",
+                return_value=datetime(2026, 5, 10, 12, 0, tzinfo=timezone.utc),
+            ):
+                fetch_recent_papers(raw_path, library_path, history_path)
+
+            self.assertEqual([paper["eprint_id"] for paper in read_json(raw_path)["papers"]], ["2026/8"])
+            self.assertEqual(read_json(raw_path)["papers"][0]["title"], "Fresh Paper Updated")
+            self.assertEqual(read_json(library_path)["count"], 1)
 
 
 if __name__ == "__main__":

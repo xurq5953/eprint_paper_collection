@@ -123,6 +123,48 @@ class AiRankerTests(unittest.TestCase):
             self.assertEqual([paper["eprint_id"] for paper in ranked], ["2026/2"])
             self.assertEqual(read_json(state_path)["screened_ids"], ["2026/1", "2026/2"])
 
+    def test_rank_papers_excludes_selected_and_archived_from_candidates(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_path = root / "raw.json"
+            output_path = root / "review_candidates.json"
+            write_json(
+                input_path,
+                {
+                    "count": 3,
+                    "papers": [
+                        {"eprint_id": "2026/1", "title": "Selected Lattice", "abstract": "LWE", "updated": "2026-05-09"},
+                        {"eprint_id": "2026/2", "title": "Archived Lattice", "abstract": "LWE", "updated": "2026-05-09"},
+                        {"eprint_id": "2026/3", "title": "Fresh Lattice", "abstract": "LWE", "updated": "2026-05-09"},
+                    ],
+                },
+            )
+            write_json(root / "selected.json", {"count": 1, "papers": [{"eprint_id": "2026/1"}]})
+            write_json(root / "archived.json", {"count": 1, "papers": [{"eprint_id": "2026/2"}]})
+
+            def fake_call(settings, prompt, raw_payload, use_response_format=True):
+                papers = [
+                    {
+                        "eprint_id": paper["eprint_id"],
+                        "chinese_summary": "相关",
+                        "match_level": "Strong Match",
+                        "relevance_score": 90,
+                        "tags": ["ePrint", "Lattice"],
+                        "reason": "命中 lattice",
+                        "selected": False,
+                        "note": "",
+                    }
+                    for paper in raw_payload["papers"]
+                ]
+                return '{"count": 3, "papers": ' + __import__("json").dumps(papers) + "}"
+
+            settings = AppSettings(ai_api_key="key", ai_batch_size=10)
+            with patch("eprint_flow.ai_ranker._call_chat_completion", side_effect=fake_call):
+                ranked = rank_papers_with_ai(input_path, output_path, settings=settings, prefilter_keywords=None)
+
+            self.assertEqual([paper["eprint_id"] for paper in ranked], ["2026/1", "2026/2", "2026/3"])
+            self.assertEqual([paper["eprint_id"] for paper in read_json(output_path)["papers"]], ["2026/3"])
+
     def test_prefilter_sends_all_candidates_to_ai(self):
         raw_payload = {
             "count": 4,
