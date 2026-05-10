@@ -4,6 +4,7 @@ import argparse
 import html
 import sys
 import threading
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from eprint_flow.ai_ranker import (
     generate_prefilter_keywords,
     level_counts as ai_level_counts,
     load_prefilter_keywords,
+    normalize_prefilter_keywords,
     rank_papers_with_ai,
     save_prefilter_keywords,
 )
@@ -397,6 +399,99 @@ def _inject_style() -> None:
         .archive-button-offset {
             height: 1.15rem;
         }
+        .prefilter-keyword-wrap {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            gap: 0.18rem 0.28rem;
+            margin: -0.15rem 0 0.28rem;
+            padding-top: 0.15rem;
+        }
+        .prefilter-keyword-pill {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            width: fit-content;
+            min-height: 1.28rem;
+            padding: 0.13rem 0.74rem 0.13rem 0.4rem;
+            border-radius: 0.35rem;
+            border: 1px solid #cbd5e1;
+            background: #f8fafc;
+            color: #334155;
+            font-size: 0.72rem;
+            line-height: 1.05;
+            white-space: nowrap;
+        }
+        .prefilter-keyword-delete {
+            position: absolute;
+            top: -0.23rem;
+            right: -0.18rem;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 0.76rem;
+            height: 0.76rem;
+            border-radius: 999px;
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+            color: #475569;
+            line-height: 1;
+            text-decoration: none !important;
+            text-decoration-line: none !important;
+            z-index: 1;
+        }
+        .prefilter-keyword-delete::before,
+        .prefilter-keyword-delete::after {
+            content: "";
+            position: absolute;
+            width: 0.42rem;
+            height: 1px;
+            border-radius: 999px;
+            background: #64748b;
+            left: 50%;
+            top: 50%;
+            transform-origin: center;
+        }
+        .prefilter-keyword-delete::before {
+            transform: translate(-50%, -50%) rotate(45deg);
+        }
+        .prefilter-keyword-delete::after {
+            transform: translate(-50%, -50%) rotate(-45deg);
+        }
+        .prefilter-keyword-delete:hover {
+            border-color: #64748b;
+            background: #f1f5f9;
+            color: #0f172a;
+            text-decoration: none !important;
+            text-decoration-line: none !important;
+        }
+        .prefilter-keyword-delete:hover::before,
+        .prefilter-keyword-delete:hover::after {
+            background: #334155;
+        }
+        .prefilter-keyword-add {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 1.28rem;
+            height: 1.28rem;
+            border-radius: 999px;
+            border: 1px solid #cbd5e1;
+            background: #f8fafc;
+            color: #334155;
+            font-size: 0.86rem;
+            line-height: 1;
+            font-weight: 700;
+            text-decoration: none !important;
+            text-decoration-line: none !important;
+        }
+        .prefilter-keyword-add:hover {
+            border-color: #64748b;
+            color: #0f172a;
+            background: #f1f5f9;
+            text-decoration: none !important;
+            text-decoration-line: none !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -419,9 +514,49 @@ def _inject_style() -> None:
                     }
                 });
             };
+            const rememberScroll = function() {
+                try {
+                    window.parent.sessionStorage.setItem('eprintFlowScrollY', String(window.parent.scrollY || 0));
+                } catch (err) {}
+            };
+            const restoreScroll = function() {
+                let value = null;
+                try {
+                    value = window.parent.sessionStorage.getItem('eprintFlowScrollY');
+                } catch (err) {}
+                if (!value) return;
+                const y = Number(value);
+                if (!Number.isFinite(y)) return;
+                const scrollBack = function() {
+                    window.parent.scrollTo({top: y, left: 0, behavior: 'instant'});
+                };
+                window.parent.requestAnimationFrame(scrollBack);
+                window.parent.setTimeout(scrollBack, 120);
+                window.parent.setTimeout(function() {
+                    scrollBack();
+                    try {
+                        window.parent.sessionStorage.removeItem('eprintFlowScrollY');
+                    } catch (err) {}
+                }, 500);
+            };
+            const prefilterClickHandler = function(e) {
+                const target = e.target && e.target.closest
+                    ? e.target.closest('.prefilter-keyword-delete, .prefilter-keyword-add')
+                    : null;
+                if (!target) return;
+                rememberScroll();
+                if (target.classList.contains('prefilter-keyword-delete')) {
+                    const pill = target.closest('.prefilter-keyword-pill');
+                    if (pill) pill.remove();
+                }
+            };
             if (!window.parent.__eprintFlowCopyHandlerInstalled) {
                 window.parent.__eprintFlowCopyHandlerInstalled = true;
                 window.parent.addEventListener('keydown', handler, true);
+            }
+            if (!window.parent.__eprintFlowPrefilterClickHandlerInstalled) {
+                window.parent.__eprintFlowPrefilterClickHandlerInstalled = true;
+                window.parent.document.addEventListener('click', prefilterClickHandler, true);
             }
             if (!window.parent.__eprintFlowClearCachesObserverInstalled) {
                 window.parent.__eprintFlowClearCachesObserverInstalled = true;
@@ -431,6 +566,7 @@ def _inject_style() -> None:
                 );
             }
             suppressClearCachesDialog();
+            restoreScroll();
         })();
         </script>
         """,
@@ -454,6 +590,109 @@ def _short_summary(value: object, max_chars: int = 100) -> str:
     if len(text) <= max_chars:
         return text
     return text[: max_chars - 1].rstrip() + "…"
+
+
+def _remove_prefilter_keyword(keywords: list[str], keyword: str) -> list[str]:
+    return [item for item in keywords if item != keyword]
+
+
+def _add_prefilter_keyword(keywords: list[str], keyword: str) -> list[str]:
+    return normalize_prefilter_keywords([*keywords, keyword])
+
+
+def _prefilter_action_url(action: str, value: str = "1") -> str:
+    return f"?{action}={urllib.parse.quote(value, safe='')}"
+
+
+def _query_param_value(name: str) -> str:
+    value = st.query_params.get(name, "")
+    if isinstance(value, list):
+        return str(value[0] if value else "")
+    return str(value or "")
+
+
+def _clear_prefilter_query_params() -> None:
+    for key in ("delete_prefilter_keyword", "show_prefilter_keyword_add"):
+        if key in st.query_params:
+            del st.query_params[key]
+
+
+def _prefilter_keywords_markup(keywords: list[str]) -> str:
+    chips = []
+    for keyword in keywords:
+        escaped_keyword = html.escape(keyword)
+        delete_url = html.escape(_prefilter_action_url("delete_prefilter_keyword", keyword), quote=True)
+        delete_title = html.escape(f"删除关键词：{keyword}", quote=True)
+        chips.append(
+            '<span class="prefilter-keyword-pill">'
+            f'<span class="prefilter-keyword-text">{escaped_keyword}</span>'
+            f'<a class="prefilter-keyword-delete" href="{delete_url}" title="{delete_title}" '
+            f'aria-label="{delete_title}" target="_self"></a>'
+            "</span>"
+        )
+    add_url = html.escape(_prefilter_action_url("show_prefilter_keyword_add"), quote=True)
+    chips.append(f'<a class="prefilter-keyword-add" href="{add_url}" title="新增 Local prefilter 关键词" target="_self">+</a>')
+    return '<div class="prefilter-keyword-wrap">' + "".join(chips) + "</div>"
+
+
+def _prefilter_keyword_input_key() -> str:
+    version = int(st.session_state.get("prefilter_keyword_input_version", 0))
+    return f"prefilter_keyword_new_{version}"
+
+
+def _reset_prefilter_keyword_input() -> None:
+    st.session_state.prefilter_keyword_input_version = int(
+        st.session_state.get("prefilter_keyword_input_version", 0)
+    ) + 1
+
+
+def _render_prefilter_keywords_editor(keywords: list[str], interest_direction: str) -> None:
+    delete_keyword = urllib.parse.unquote(_query_param_value("delete_prefilter_keyword")).strip()
+    if delete_keyword:
+        save_prefilter_keywords(_remove_prefilter_keyword(keywords, delete_keyword), interest_direction)
+        st.session_state.prefilter_keyword_notice = f"已删除关键词：{delete_keyword}"
+        _clear_prefilter_query_params()
+        st.rerun()
+
+    if _query_param_value("show_prefilter_keyword_add"):
+        st.session_state.show_prefilter_keyword_add = True
+        _clear_prefilter_query_params()
+        st.rerun()
+
+    notice = st.session_state.pop("prefilter_keyword_notice", None)
+    if notice:
+        st.success(notice)
+
+    if not keywords:
+        st.caption("Local prefilter keywords: 尚未生成。点击 Save 后会向 AI 请求关键词列表。")
+    else:
+        st.caption(f"Local prefilter keywords ({len(keywords)}):")
+
+    st.markdown(_prefilter_keywords_markup(keywords), unsafe_allow_html=True)
+
+    if st.session_state.get("show_prefilter_keyword_add"):
+        input_key = _prefilter_keyword_input_key()
+        input_col, add_col, cancel_col = st.columns([5, 1, 1], vertical_alignment="bottom")
+        input_col.text_input(
+            "新增 Local prefilter 关键词",
+            key=input_key,
+            label_visibility="collapsed",
+            placeholder="Add keyword",
+        )
+        if add_col.button("Add", key="prefilter_keyword_add_submit", use_container_width=True):
+            new_keywords = _add_prefilter_keyword(keywords, st.session_state.get(input_key, ""))
+            if new_keywords == normalize_prefilter_keywords(keywords):
+                st.warning("请输入一个新的有效关键词。")
+            else:
+                save_prefilter_keywords(new_keywords, interest_direction)
+                st.session_state.show_prefilter_keyword_add = False
+                _reset_prefilter_keyword_input()
+                st.session_state.prefilter_keyword_notice = "已新增 Local prefilter 关键词。"
+                st.rerun()
+        if cancel_col.button("Cancel", key="prefilter_keyword_add_cancel", use_container_width=True):
+            st.session_state.show_prefilter_keyword_add = False
+            _reset_prefilter_keyword_input()
+            st.rerun()
 
 
 def _english_tags(tags: object) -> list[str]:
@@ -707,10 +946,7 @@ def _workflow_tab() -> None:
         st.warning("感兴趣方向已修改。点击 Save 后会更新本地 Prompt 和 Local prefilter 关键词。")
 
     keywords = load_prefilter_keywords(interest_direction=saved_interest_direction) or []
-    if keywords:
-        st.caption(f"Local prefilter keywords ({len(keywords)}): " + ", ".join(keywords))
-    else:
-        st.caption("Local prefilter keywords: 尚未生成。点击 Save 后会向 AI 请求关键词列表。")
+    _render_prefilter_keywords_editor(keywords, saved_interest_direction)
 
     prompt_text = _load_prompt_preview(saved_interest_direction)
     st.session_state.ai_prompt = prompt_text

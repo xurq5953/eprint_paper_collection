@@ -4,13 +4,33 @@ from pathlib import Path
 
 from eprint_flow.jsonio import read_json, write_json
 from eprint_flow.review_app import (
+    _add_prefilter_keyword,
     _archive_preview_ids,
     _archive_review_rows,
+    _prefilter_keywords_markup,
+    _remove_prefilter_keyword,
     _save_review_rows,
 )
 
 
 class ReviewWorkflowTests(unittest.TestCase):
+    def test_prefilter_keyword_edit_helpers_normalize_and_dedupe(self):
+        keywords = ["lwe", "fhe"]
+
+        self.assertEqual(_remove_prefilter_keyword(keywords, "lwe"), ["fhe"])
+        self.assertEqual(_add_prefilter_keyword(keywords, "  Ring   LWE  "), ["lwe", "fhe", "ring lwe"])
+        self.assertEqual(_add_prefilter_keyword(keywords, "FHE"), ["lwe", "fhe"])
+
+    def test_prefilter_keyword_markup_uses_natural_width_chips(self):
+        markup = _prefilter_keywords_markup(["ring lwe", "fhe"])
+
+        self.assertIn('class="prefilter-keyword-pill"', markup)
+        self.assertIn('class="prefilter-keyword-delete"', markup)
+        self.assertIn("delete_prefilter_keyword=ring%20lwe", markup)
+        self.assertIn('target="_self"', markup)
+        self.assertIn('class="prefilter-keyword-add"', markup)
+        self.assertIn("show_prefilter_keyword_add=1", markup)
+
     def test_save_moves_selected_papers_out_of_candidates(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
