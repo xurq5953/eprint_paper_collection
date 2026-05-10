@@ -2,6 +2,7 @@ import unittest
 
 from eprint_flow.config import ENV_PATH
 from eprint_flow.paths import (
+    ARCHIVED,
     AI_PROMPT,
     DATA_DIR,
     INTEREST_DIRECTION,
@@ -24,6 +25,7 @@ class PathsTests(unittest.TestCase):
             REVIEW_CANDIDATES,
             REVIEW_STATE,
             SELECTED,
+            ARCHIVED,
             AI_PROMPT,
             INTEREST_DIRECTION,
         ]

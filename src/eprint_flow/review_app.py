@@ -4,6 +4,7 @@ import argparse
 import html
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -36,6 +37,7 @@ from eprint_flow.jsonio import read_json, write_json
 from eprint_flow.obsidian import update_obsidian
 from eprint_flow.paths import (
     AI_PROMPT,
+    ARCHIVED,
     DEFAULT_INTEREST_DIRECTION,
     INTEREST_DIRECTION,
     RAW_PAPERS,
@@ -77,14 +79,29 @@ def _args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--candidates", default=str(REVIEW_CANDIDATES))
     parser.add_argument("--selected", default=str(SELECTED))
+    parser.add_argument("--archived", default=str(ARCHIVED))
     parser.add_argument("--state", default=str(REVIEW_STATE))
     args, _ = parser.parse_known_args()
     return args
 
 
-def _load_candidates(path: Path) -> list[dict]:
-    payload = read_json(path)
+def _papers_from_payload(payload: object) -> list[dict]:
     papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
+    if not isinstance(papers, list):
+        return []
+    return [paper for paper in papers if isinstance(paper, dict)]
+
+
+def _load_papers(path: Path) -> list[dict]:
+    return _papers_from_payload(read_json(path, default={"papers": []}))
+
+
+def _write_papers(path: Path, papers: list[dict]) -> None:
+    write_json(path, {"count": len(papers), "papers": papers})
+
+
+def _load_candidates(path: Path) -> list[dict]:
+    papers = _load_papers(path)
     for paper in papers:
         paper.setdefault("selected", False)
         paper.setdefault("note", "")
@@ -98,16 +115,13 @@ def _load_candidates(path: Path) -> list[dict]:
 def _paper_count(path: Path) -> int:
     if not path.exists():
         return 0
-    payload = read_json(path, default={"papers": []})
-    papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
-    return len(papers)
+    return len(_load_papers(path))
 
 
 def _raw_paper_date_range(path: Path) -> str:
     if not path.exists():
         return ""
-    payload = read_json(path, default={"papers": []})
-    papers = payload["papers"] if isinstance(payload, dict) and "papers" in payload else payload
+    papers = _load_papers(path)
     dates = sorted(
         str(paper.get("updated", "")).strip()
         for paper in papers
@@ -123,7 +137,7 @@ def _raw_paper_date_range(path: Path) -> str:
 def _clear_loaded_candidates() -> None:
     prefixes = ("selected_", "level_", "score_", "tags_", "note_")
     for key in list(st.session_state):
-        if key in {"papers", "editor"} or key.startswith(prefixes):
+        if key in {"papers", "editor", "archive_preview_ids"} or key.startswith(prefixes):
             st.session_state.pop(key, None)
 
 
@@ -152,13 +166,71 @@ def _normalize_row(row: dict) -> dict:
     return item
 
 
-def _save_state(rows: list[dict], candidates_path: Path, selected_path: Path, state_path: Path) -> int:
+def _eprint_id(paper: dict) -> str:
+    return str(paper.get("eprint_id", "")).strip()
+
+
+def _merge_unique_by_eprint_id(existing: list[dict], updates: list[dict]) -> list[dict]:
+    merged: dict[str, dict] = {}
+    anonymous: list[dict] = []
+    for paper in existing + updates:
+        eprint_id = _eprint_id(paper)
+        if not eprint_id:
+            anonymous.append(paper)
+            continue
+        merged[eprint_id] = paper
+    return anonymous + list(merged.values())
+
+
+def _save_review_rows(
+    rows: list[dict],
+    candidates_path: Path,
+    selected_path: Path,
+    state_path: Path,
+) -> tuple[int, int]:
     normalized = [_normalize_row(row) for row in rows]
     selected = [row for row in normalized if row.get("selected")]
-    write_json(candidates_path, {"count": len(normalized), "papers": normalized})
-    write_json(state_path, {"count": len(normalized), "papers": normalized})
-    write_json(selected_path, {"count": len(selected), "papers": selected})
-    return len(selected)
+    remaining = [row for row in normalized if not row.get("selected")]
+    merged_selected = _merge_unique_by_eprint_id(_load_papers(selected_path), selected)
+    _write_papers(candidates_path, remaining)
+    _write_papers(state_path, remaining)
+    _write_papers(selected_path, merged_selected)
+    return len(merged_selected), len(remaining)
+
+
+def _archive_preview_ids(visible_rows: list[dict], target_id: str) -> list[str]:
+    visible_ids = [_eprint_id(row) for row in visible_rows]
+    if not target_id or target_id not in visible_ids:
+        return []
+    eligible_ids = set(visible_ids[: visible_ids.index(target_id) + 1])
+    return [
+        _eprint_id(row)
+        for row in visible_rows
+        if _eprint_id(row) in eligible_ids and not bool(row.get("selected", False))
+    ]
+
+
+def _archive_review_rows(
+    rows: list[dict],
+    archive_ids: list[str],
+    candidates_path: Path,
+    archived_path: Path,
+    state_path: Path,
+) -> tuple[int, int]:
+    archive_id_set = {str(eprint_id).strip() for eprint_id in archive_ids if str(eprint_id).strip()}
+    normalized = [_normalize_row(row) for row in rows]
+    archived_at = datetime.now(timezone.utc).isoformat()
+    to_archive = [
+        {**row, "selected": False, "archived_at": archived_at}
+        for row in normalized
+        if _eprint_id(row) in archive_id_set and not row.get("selected")
+    ]
+    remaining = [row for row in normalized if _eprint_id(row) not in {_eprint_id(paper) for paper in to_archive}]
+    merged_archived = _merge_unique_by_eprint_id(_load_papers(archived_path), to_archive)
+    _write_papers(candidates_path, remaining)
+    _write_papers(state_path, remaining)
+    _write_papers(archived_path, merged_archived)
+    return len(to_archive), len(remaining)
 
 
 def _inject_style() -> None:
@@ -203,6 +275,37 @@ def _inject_style() -> None:
         }
         div[data-testid="stCheckbox"] p {
             font-size: 1rem;
+        }
+        div[class*="st-key-review_action_bar"] {
+            position: fixed;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            z-index: 999;
+            padding: 0.7rem 1.25rem 0.85rem;
+            border-top: 1px solid #cbd5e1;
+            background: rgba(255, 255, 255, 0.96);
+            box-shadow: 0 -8px 24px rgba(15, 23, 42, 0.12);
+            backdrop-filter: blur(8px);
+        }
+        div[class*="st-key-preview_card_"] {
+            background: #fff7ed;
+            border-radius: 0.5rem;
+            outline: 2px solid #f97316;
+            outline-offset: 2px;
+        }
+        .archive-preview-label {
+            display: inline-block;
+            margin-bottom: 0.35rem;
+            padding: 0.15rem 0.45rem;
+            border-radius: 0.35rem;
+            background: #fed7aa;
+            color: #9a3412;
+            font-size: 0.78rem;
+            font-weight: 700;
+        }
+        .eprint-action-spacer {
+            height: 5.75rem;
         }
         </style>
         """,
@@ -296,7 +399,7 @@ def _link_html(label: str, url: str) -> str:
     return f'<a href="{html.escape(url, quote=True)}" target="_blank">{html.escape(label)}</a>'
 
 
-def _apply_paper_widgets(paper: dict) -> dict:
+def _apply_paper_widgets(paper: dict, archive_preview: bool = False) -> tuple[dict, bool]:
     eprint_id = paper.get("eprint_id", "")
     title = paper.get("title", "")
     authors = _paper_text_list(paper.get("authors", []))
@@ -305,7 +408,11 @@ def _apply_paper_widgets(paper: dict) -> dict:
     relevance_score = int(paper.get("relevance_score", 0) or 0)
     paper_direction = _paper_direction(paper)
 
-    with st.container(border=True):
+    card_prefix = "preview_card" if archive_preview else "card"
+    archive_to_here = False
+    with st.container(border=True, key=_widget_key(card_prefix, paper)):
+        if archive_preview:
+            st.markdown('<span class="archive-preview-label">Archive preview</span>', unsafe_allow_html=True)
         direction_col, main_col, meta_col, pick_col = st.columns([1.25, 6.4, 2.1, 1.0], vertical_alignment="top")
         with direction_col:
             st.markdown(
@@ -357,17 +464,26 @@ def _apply_paper_widgets(paper: dict) -> dict:
                 value=bool(paper.get("selected", False)),
                 key=_widget_key("selected", paper),
             )
+            archive_to_here = st.button(
+                "归档到此",
+                help="预览归档当前可见列表顶部到这篇之间未收录的论文。",
+                use_container_width=True,
+                key=_widget_key("archive_to", paper),
+            )
 
-    return {
-        **paper,
-        "selected": selected,
-        "paper_direction": paper_direction,
-        "chinese_summary": summary,
-        "match_level": match_level,
-        "relevance_score": relevance_score,
-        "tags_text": tags_text,
-        "note": str(paper.get("note", "") or ""),
-    }
+    return (
+        {
+            **paper,
+            "selected": selected,
+            "paper_direction": paper_direction,
+            "chinese_summary": summary,
+            "match_level": match_level,
+            "relevance_score": relevance_score,
+            "tags_text": tags_text,
+            "note": str(paper.get("note", "") or ""),
+        },
+        archive_to_here,
+    )
 
 
 def _paper_from_widget_state(paper: dict) -> dict:
@@ -389,9 +505,9 @@ def _save_current_review_state(
     state_path: Path,
 ) -> int:
     rows = [_paper_from_widget_state(paper) for paper in papers]
-    count = _save_state(rows, candidates_path, selected_path, state_path)
-    st.session_state.papers = rows
-    return count
+    selected_count, _ = _save_review_rows(rows, candidates_path, selected_path, state_path)
+    st.session_state.papers = [row for row in rows if not bool(row.get("selected", False))]
+    return selected_count
 
 
 def _workflow_tab() -> None:
@@ -402,7 +518,8 @@ def _workflow_tab() -> None:
     raw_date_range = _raw_paper_date_range(RAW_PAPERS)
     candidate_count = _paper_count(REVIEW_CANDIDATES)
     selected_count = _paper_count(SELECTED)
-    raw_col, candidate_col, selected_col = st.columns(3)
+    archived_count = _paper_count(ARCHIVED)
+    raw_col, candidate_col, selected_col, archived_col = st.columns(4)
     with raw_col:
         st.metric("Raw papers", raw_count)
         if raw_date_range:
@@ -411,6 +528,8 @@ def _workflow_tab() -> None:
         st.metric("Review candidates", candidate_count)
     with selected_col:
         st.metric("Selected", selected_count)
+    with archived_col:
+        st.metric("Archived", archived_count)
 
     if st.session_state.pop("fetch_success", None):
         st.success(st.session_state.pop("fetch_success_message", "Fetched ePrint papers."))
@@ -589,14 +708,20 @@ def _workflow_tab() -> None:
             st.rerun()
 
 
-def _review_tab(candidates_path: Path, selected_path: Path, state_path: Path) -> None:
+def _review_tab(candidates_path: Path, selected_path: Path, archived_path: Path, state_path: Path) -> None:
     st.subheader("Review Papers")
     if not candidates_path.exists():
         st.info("No candidates yet. Fetch papers and run AI screening in the Flow tab first.")
         return
 
+    if st.session_state.pop("review_success", None):
+        st.success(st.session_state.pop("review_success_message", "Review state saved."))
+    if st.session_state.pop("review_warning", None):
+        st.warning(st.session_state.pop("review_warning_message", "No papers to archive."))
+
     if "papers" not in st.session_state:
         st.session_state.papers = _load_candidates(candidates_path)
+    st.session_state.setdefault("archive_preview_ids", [])
 
     papers = st.session_state.papers
     levels = ["Strong Match", "Possible Match", "Weak Match"]
@@ -627,11 +752,17 @@ def _review_tab(candidates_path: Path, selected_path: Path, state_path: Path) ->
         st.info("No papers match the current filters.")
         return
 
-    if st.button("Save current review state", type="primary", key="save_review_top"):
-        count = _save_current_review_state(papers, candidates_path, selected_path, state_path)
-        st.success(f"Saved {count} selected papers to {selected_path}")
+    preview_ids = set(st.session_state.get("archive_preview_ids") or [])
+    if preview_ids:
+        st.warning(f"Previewing {len(preview_ids)} papers for archive. Confirm or cancel in the floating action bar.")
 
-    edited = [_apply_paper_widgets(paper) for paper in filtered]
+    edited = []
+    archive_target_id = ""
+    for paper in filtered:
+        row, archive_to_here = _apply_paper_widgets(paper, archive_preview=_eprint_id(paper) in preview_ids)
+        edited.append(row)
+        if archive_to_here:
+            archive_target_id = _eprint_id(row)
     edited_by_id = {row["eprint_id"]: row for row in edited}
     merged = []
     for paper in papers:
@@ -640,14 +771,148 @@ def _review_tab(candidates_path: Path, selected_path: Path, state_path: Path) ->
         else:
             merged.append(paper)
 
-    col1, col2 = st.columns([1, 5])
-    with col1:
-        if st.button("Save selections", type="primary", key="save_review_bottom"):
-            count = _save_state(merged, candidates_path, selected_path, state_path)
-            st.session_state.papers = merged
-            st.success(f"Saved {count} selected papers to {selected_path}")
-    with col2:
-        st.write("保存会同时更新 review candidates、review state 和 selected.json。")
+    st.session_state.papers = merged
+    if archive_target_id:
+        visible_rows = [edited_by_id.get(_eprint_id(paper), paper) for paper in filtered]
+        archive_ids = _archive_preview_ids(visible_rows, archive_target_id)
+        if archive_ids:
+            st.session_state.archive_preview_ids = archive_ids
+            st.rerun()
+        else:
+            st.session_state.review_warning = True
+            st.session_state.review_warning_message = (
+                "No unselected visible papers from the top of the current list to that paper."
+            )
+            st.rerun()
+
+    st.markdown('<div class="eprint-action-spacer"></div>', unsafe_allow_html=True)
+    with st.container(key="review_action_bar"):
+        if preview_ids:
+            confirm_col, cancel_col, info_col = st.columns([1.2, 1.2, 5], vertical_alignment="center")
+            with confirm_col:
+                if st.button("Confirm archive", type="primary", use_container_width=True, key="confirm_archive"):
+                    archived_count, remaining_count = _archive_review_rows(
+                        merged,
+                        list(preview_ids),
+                        candidates_path,
+                        archived_path,
+                        state_path,
+                    )
+                    remaining_ids = {
+                        _eprint_id(paper)
+                        for paper in _load_papers(candidates_path)
+                    }
+                    st.session_state.papers = [
+                        paper for paper in merged if _eprint_id(paper) in remaining_ids
+                    ]
+                    st.session_state.archive_preview_ids = []
+                    st.session_state.review_success = True
+                    st.session_state.review_success_message = (
+                        f"Archived {archived_count} papers. {remaining_count} candidates remain."
+                    )
+                    st.rerun()
+            with cancel_col:
+                if st.button("Cancel archive", use_container_width=True, key="cancel_archive"):
+                    st.session_state.archive_preview_ids = []
+                    st.rerun()
+            with info_col:
+                st.caption("Archive preview is highlighted above. Selected papers are never archived.")
+        else:
+            save_col, info_col = st.columns([1.2, 6.2], vertical_alignment="center")
+            with save_col:
+                if st.button("Save", type="primary", use_container_width=True, key="save_review_floating"):
+                    selected_count, remaining_count = _save_review_rows(
+                        merged,
+                        candidates_path,
+                        selected_path,
+                        state_path,
+                    )
+                    remaining_ids = {
+                        _eprint_id(paper)
+                        for paper in _load_papers(candidates_path)
+                    }
+                    st.session_state.papers = [
+                        paper for paper in merged if _eprint_id(paper) in remaining_ids
+                    ]
+                    st.session_state.review_success = True
+                    st.session_state.review_success_message = (
+                        f"Saved {selected_count} selected papers. {remaining_count} candidates remain."
+                    )
+                    st.rerun()
+            with info_col:
+                st.caption("Save moves selected papers out of candidates. Use a paper card's 归档到此 button to preview an archive range.")
+
+
+def _readonly_paper_card(paper: dict) -> None:
+    eprint_id = paper.get("eprint_id", "")
+    title = paper.get("title", "")
+    authors = _paper_text_list(paper.get("authors", []))
+    match_level = paper.get("match_level", "")
+    relevance_score = int(paper.get("relevance_score", 0) or 0)
+    links = " · ".join(
+        link
+        for link in [
+            _link_html("ePrint 页面", str(paper.get("paper_url", "") or "")),
+            _link_html("PDF", str(paper.get("pdf_url", "") or "")),
+        ]
+        if link
+    )
+    tags = _paper_text_list(_english_tags(paper.get("tags", [])))
+    with st.container(border=True):
+        main_col, meta_col = st.columns([5, 2], vertical_alignment="top")
+        with main_col:
+            st.markdown(f"**{title}**")
+            if authors:
+                st.caption(authors)
+            summary = _short_summary(paper.get("chinese_summary", ""))
+            if summary:
+                st.markdown(f"**中文总结**  \n{summary}")
+            if tags:
+                st.caption(f"Tags: {tags}")
+        with meta_col:
+            meta_parts = [
+                html.escape(str(eprint_id)),
+                f"<strong>Match</strong> {html.escape(str(match_level))}",
+                f"<strong>Score</strong> {relevance_score}",
+            ]
+            if links:
+                meta_parts.append(links)
+            st.markdown(
+                "<div class='paper-right'>"
+                + "<br>".join(meta_parts)
+                + "</div>",
+                unsafe_allow_html=True,
+            )
+
+
+def _selected_tab(selected_path: Path) -> None:
+    st.subheader("Selected Papers")
+    papers = _load_papers(selected_path)
+    st.metric("Selected papers", len(papers))
+    if not papers:
+        st.info("No selected papers yet. Pick papers in Review and click Save.")
+        return
+
+    query = st.text_input("Search selected papers", "")
+    query_lower = query.lower().strip()
+    filtered = []
+    for paper in papers:
+        haystack = " ".join(
+            [
+                str(paper.get("title", "")),
+                str(paper.get("abstract", "")),
+                str(paper.get("paper_direction", "")),
+                _paper_text_list(paper.get("authors", [])),
+                _paper_text_list(paper.get("tags", [])),
+                str(paper.get("category", "")),
+            ]
+        ).lower()
+        if not query_lower or query_lower in haystack:
+            filtered.append(paper)
+
+    st.caption(f"{len(filtered)} shown / {len(papers)} total")
+    for paper in filtered:
+        _readonly_paper_card(paper)
 
 
 def _import_tab() -> None:
@@ -780,16 +1045,21 @@ def main() -> None:
     args = _args()
     candidates_path = Path(args.candidates)
     selected_path = Path(args.selected)
+    archived_path = Path(args.archived)
     state_path = Path(args.state)
 
     st.set_page_config(page_title="ePrint量子速读", layout="wide")
     _inject_style()
     st.title("ePrint量子速读")
-    flow_page, review_page, import_page, settings_page = st.tabs(["Flow", "Review", "Import", "Settings"])
+    flow_page, review_page, selected_page, import_page, settings_page = st.tabs(
+        ["Flow", "Review", "Selected", "Import", "Settings"]
+    )
     with flow_page:
         _workflow_tab()
     with review_page:
-        _review_tab(candidates_path, selected_path, state_path)
+        _review_tab(candidates_path, selected_path, archived_path, state_path)
+    with selected_page:
+        _selected_tab(selected_path)
     with import_page:
         _import_tab()
     with settings_page:
